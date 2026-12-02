@@ -93,34 +93,47 @@ html[data-held-in-room]:has([data-compact-room]) {
   --scene-line: light-dark(#dde1e7, #3a3a3a);
   --scene-muted: light-dark(#5d6674, #bdbdbd);
   --scene-text: light-dark(#161d27, #ededed);
+  --held-surface: light-dark(#ffffff, #1c1c1c);
+  --held-hover: light-dark(#f5f6f8, #272727);
+  --held-pressed: light-dark(#eef0f3, #2c2c2c);
+}
+/* Sepia: warm sheet, ink and hairlines. Literal values, not --n-*: ui/look.ts derives its sepia --n-* from the platform's
+   colours on the same element, so pointing back at --n-* could make a cycle. */
+html[data-held-in-room]:has([data-compact-room])[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']),
+html[data-held-in-room]:has([data-compact-room])[data-theme='sepia']:not([data-platform-theme='dark']) {
+  --scene-line: #d9cbaf;
+  --scene-muted: #7a6a4f;
+  --scene-text: #33260f;
+  --held-surface: #fcf8ef;
+  --held-hover: #f1e8d4;
+  --held-pressed: #eadfc6;
 }
 html[data-held-in-room]:has([data-compact-room]),
 html[data-held-in-room]:has([data-compact-room]) body,
 html[data-held-in-room]:has([data-compact-room]) [data-compact-room] {
-  background: light-dark(#ffffff, #1c1c1c);
-  color: light-dark(#161d27, #ededed);
+  background: var(--held-surface);
+  color: var(--scene-text);
 }
 
 /* The held look: one white surface edge to edge, a hairline over the strip of shots, 3px corners, 12px type in sentence case.
    The scene is the user's own and keeps its colours; only the strip under it is calmed. The :not(#_) is for weight: the
    White appearance paints this body grey with !important. */
 html[data-held-in-room]:has([data-compact-room]):not(#_) body {
-  background: light-dark(#ffffff, #1c1c1c) !important;
+  background: var(--held-surface, light-dark(#ffffff, #1c1c1c)) !important;
 }
 [data-compact-room] .compact-shots:not(#_) {
-  border-top: 1px solid light-dark(#dde1e7, #3a3a3a);
-  background: light-dark(#ffffff, #1c1c1c);
-  --scene-line: light-dark(#dde1e7, #3a3a3a);
+  border-top: 1px solid var(--scene-line);
+  background: var(--held-surface, light-dark(#ffffff, #1c1c1c));
 }
 [data-compact-room] .compact-shots button:not(#_) {
   border-radius: 3px;
   font-size: 12px;
 }
 [data-compact-room] .compact-shots button:hover:not(#_) {
-  background: light-dark(#f5f6f8, #272727);
+  background: var(--held-hover, light-dark(#f5f6f8, #272727));
 }
 [data-compact-room] .compact-shots button[aria-pressed='true']:not(#_) {
-  background: light-dark(#eef0f3, #2c2c2c);
+  background: var(--held-pressed, light-dark(#eef0f3, #2c2c2c));
 }
 [data-compact-room] .compact-shots-hint:not(#_) {
   font-size: 12px;

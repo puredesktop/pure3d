@@ -12,6 +12,14 @@
     var(--platform-colors-accent, #6c88ad)
   );
 }
+/* Sepia: the desk's warm paper, light side only. Surfaces already follow ui/look.ts's sepia --n-* through ROLES; the
+   scene's own hairline and muted ink are restated here from those neutrals (read under body, where they resolve), so
+   they cannot fall back to the platform's cool glass greys. Held in a page, compact-in-room.css sets its own. */
+:root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']):not([data-held-in-room]) body,
+:root[data-theme='sepia']:not([data-platform-theme='dark']):not([data-held-in-room]) body {
+  --scene-line: var(--n-line, #d9cbaf);
+  --scene-muted: var(--n-faint, #7a6a4f);
+}
 * {
   box-sizing: border-box;
 }
@@ -85,6 +93,7 @@ button:focus-visible {
 }
 .scene-titlebar > div {
   flex: 1;
+  min-width: 0;
   height: 28px;
   padding: 0;
   border: 0;
@@ -108,6 +117,15 @@ button:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* The app's rows never push the frame wider than the window. */
+.standalone-header,
+.scene-titlebar,
+.scene-toolbar[data-chrome='toolbar'],
+.error-banner,
+.timeline {
+  min-width: 0;
+  max-width: 100%;
 }
 .scene-toolbar[data-chrome='toolbar'] {
   flex: none;
@@ -574,7 +592,7 @@ button:focus-visible {
 .video-export-settings label { display: grid; gap: 6px; font-size: 13px; }
 .video-export-settings select { padding: 8px; border: 1px solid var(--glass-line); border-radius: var(--pure-chrome-radius, 3px); background: var(--glass-well); color: inherit; font: inherit; }
 .video-export-settings dl { display: grid; grid-template-columns: auto 1fr; gap: 8px 20px; margin: 0; font-size: 13px; }
-.video-export-settings dd { margin: 0; }
+.video-export-settings dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .video-export-settings progress { width: 100%; }
 .video-export-tabs { display: flex; align-items: center; gap: 4px; height: 38px; min-height: 38px; border-bottom: 1px solid var(--glass-line); }
 .video-export-tabs label { display: flex; align-items: center; justify-content: center; box-sizing: border-box; height: 38px; min-width: 90px; padding: 8px 12px; border-bottom: 2px solid transparent; cursor: pointer; }
@@ -767,6 +785,47 @@ button:focus-visible {
     display: none;
   }
 }
+/* Narrow: the toolbar wraps instead of scrolling out of reach, and the panels stack under the stage, which keeps a
+   usable height. Desktop keeps its side panels. */
+@media (max-width: 768px) {
+  .scene-toolbar[data-chrome='toolbar'] {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 2px;
+    height: auto;
+    padding-block: 4px;
+    overflow-x: visible;
+  }
+  .scene-toolbar .spacer {
+    min-width: 0;
+  }
+  .scene-body {
+    flex-direction: column;
+  }
+  .viewport-slot {
+    flex: 1 1 auto;
+    min-height: max(220px, 40dvh);
+  }
+  .outline {
+    order: 2;
+    width: 100%;
+    max-height: 30%;
+    border-right: 0;
+    border-top: 1px solid var(--scene-line);
+  }
+  .inspector {
+    order: 3;
+    position: static;
+    width: 100%;
+    max-height: 45%;
+    min-height: 0;
+    flex: 0 1 auto;
+    border-left: 0;
+    border-top: 1px solid var(--scene-line);
+    box-shadow: none;
+  }
+}
 @media (max-width: 700px) {
   .outline {
     display: none;
@@ -819,5 +878,77 @@ button:focus-visible {
   }
   .inspector {
     padding: 0 12px 14px;
+  }
+}
+@media (max-width: 480px) {
+  .timeline-settings {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .save-status {
+    max-width: 45%;
+  }
+  .compact-selection,
+  .compact-selection button {
+    max-width: 120px;
+  }
+}
+/* Touch: on a coarse pointer or a narrow window every control in the scene's own bars and panels is at least 44px to
+   press, and text fields are 16px so a phone does not zoom. Desktop keeps its 28px density. */
+@media (pointer: coarse), (max-width: 768px) {
+  .scene-toolbar[data-chrome='toolbar'] {
+    height: auto;
+    min-height: 48px;
+  }
+  .scene-toolbar [data-chrome='toolbar-control'],
+  .scene-toolbar [data-chrome='toolbar-select'],
+  .inspector [data-chrome='toolbar-control'],
+  .inspector [data-chrome='toolbar-select'],
+  .timeline [data-chrome='toolbar-control'],
+  .timeline [data-chrome='toolbar-select'],
+  .timeline-lane [data-chrome='toolbar-control'],
+  .timeline-lane [data-chrome='toolbar-select'],
+  .empty-scene [data-chrome] {
+    height: auto;
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .scene-body .object-row {
+    height: 44px;
+    min-height: 44px;
+  }
+  .scene-titlebar > div {
+    height: auto;
+  }
+  .scene-titlebar .scene-title,
+  .object-name,
+  .inspector .topology-input,
+  .video-export-settings select {
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .inspector .toggle-setting,
+  .timeline-lane,
+  .video-export-action button,
+  .video-export-history li > button:first-child {
+    min-height: 44px;
+  }
+  .video-export-tabs,
+  .video-export-tabs label {
+    height: auto;
+    min-height: 44px;
+  }
+  .key-track,
+  .keyframe {
+    height: 44px;
+  }
+  .keyframe {
+    width: 32px;
+  }
+  .scrubber input {
+    min-height: 44px;
+  }
+  .texture-library-item {
+    min-height: 44px;
   }
 }
