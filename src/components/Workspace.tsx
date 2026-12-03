@@ -81,6 +81,7 @@ import {
   type StudioStageState,
 } from '../lib/studioPresets'
 import { resolveLook } from '../lib/look'
+import { assertInspectFileSize } from '../lib/sceneInspector'
 import { useSceneState } from '../hooks/useSceneState'
 import { starterScene, makeObject, parseScene } from '../lib/scene'
 import { importModel } from '../lib/importModel'
@@ -305,11 +306,20 @@ export function Workspace({
     inspectorSetByHand.current = true
     if (window.innerWidth >= 1000) store.workspace({ inspector: true })
   }, [store, compact, state.selectedId])
-  // Keep studio exposure slider in sync with scene document look changes (e.g. undo/redo or LookInspector).
+  // Keep studio controls in sync with scene document look changes (Undo/Redo, LookInspector, reopen).
   useEffect(() => {
-    const docExposure = resolveLook(state.scene).exposure
+    const resolved = resolveLook(state.scene)
     setStudioState(prev =>
-      prev.exposure === docExposure ? prev : { ...prev, exposure: docExposure },
+      prev.exposure === resolved.exposure &&
+      prev.activePresetId === resolved.studioPreset &&
+      prev.clayOverride === resolved.clayOverride
+        ? prev
+        : {
+            ...prev,
+            exposure: resolved.exposure,
+            activePresetId: resolved.studioPreset,
+            clayOverride: resolved.clayOverride,
+          },
     )
   }, [state.scene])
   const toggleInspectorTab = (tab: InspectorTab) => {
@@ -659,6 +669,7 @@ export function Workspace({
               return
             }
             run(async () => {
+              assertInspectFileSize(file.name, file.size)
               const isText = lower.endsWith('.gltf') || lower.endsWith('.usda')
               const data = isText ? await file.text() : await file.arrayBuffer()
               setPendingInspectFile({ name: file.name, data })

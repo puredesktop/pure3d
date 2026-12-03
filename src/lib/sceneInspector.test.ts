@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest'
 import * as THREE from 'three'
 import {
   SceneInspectionError,
+  assertInspectFileSize,
+  assertSelfContainedPreviewAsset,
   formatBytes,
   inspectAssetFile,
   inspectGLB,
@@ -280,6 +282,58 @@ describe('GLB & glTF 2.0 inspection', () => {
     expect(report.issues.some(i => i.code === 'EXTERNAL_RESOURCES')).toBe(true)
     expect(report.issues.some(i => i.code === 'REQUIRED_COMPRESSION_EXTENSION')).toBe(true)
   })
+
+  it('rejects duplicate GLB JSON/BIN chunks, external image URIs, and out-of-bounds bufferViews', async () => {
+    // Duplicate JSON chunk GLB (smuggled second JSON chunk)
+    const j1 = new TextEncoder().encode(JSON.stringify({ asset: { version: '2.0' } }))
+    const p1 = Math.ceil(j1.length / 4) * 4
+    const j2 = new TextEncoder().encode(
+      JSON.stringify({ asset: { version: '2.0' }, images: [{ uri: 'https://evil.example/a.png' }] }),
+    )
+    const p2 = Math.ceil(j2.length / 4) * 4
+    const dupTotal = 12 + 8 + p1 + 8 + p2
+    const dupBuf = new Uint8Array(dupTotal)
+    const dv = new DataView(dupBuf.buffer)
+    dv.setUint32(0, 0x46546c67, true)
+    dv.setUint32(4, 2, true)
+    dv.setUint32(8, dupTotal, true)
+    dv.setUint32(12, p1, true)
+    dv.setUint32(16, 0x4e4f534a, true)
+    dupBuf.fill(0x20, 20, 20 + p1)
+    dupBuf.set(j1, 20)
+    const secondOffset = 20 + p1
+    dv.setUint32(secondOffset, p2, true)
+    dv.setUint32(secondOffset + 4, 0x4e4f534a, true)
+    dupBuf.fill(0x20, secondOffset + 8, secondOffset + 8 + p2)
+    dupBuf.set(j2, secondOffset + 8)
+
+    expect(() => inspectGLB(dupBuf.buffer, 'dup-json.glb')).toThrow(/Duplicate GLB JSON chunk/i)
+    expect(() => assertSelfContainedPreviewAsset(dupBuf.buffer, 'dup-json.glb')).toThrow(/Duplicate GLB JSON chunk/i)
+    await expect(importModel(dupBuf.buffer, 'glb')).rejects.toThrow(/Duplicate GLB JSON chunk/i)
+
+    // External image URI must block viewport preview loading
+    const extImgGltf = JSON.stringify({
+      asset: { version: '2.0' },
+      images: [{ uri: 'textures/external.png' }],
+    })
+    const extReport = inspectGLTF(extImgGltf, 'ext-img.gltf')
+    expect(extReport.canLoadIntoViewport).toBe(false)
+    expect(() => assertSelfContainedPreviewAsset(extImgGltf, 'ext-img.gltf')).toThrow(/external/i)
+
+    // Out-of-bounds bufferView against GLB BIN chunk
+    const oobGlb = buildGlbFromJson(
+      {
+        asset: { version: '2.0' },
+        buffers: [{ byteLength: 100 }],
+        bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 64 }],
+      },
+      new Uint8Array(16),
+    )
+    const oobReport = inspectGLB(oobGlb, 'oob.glb')
+    expect(oobReport.canLoadIntoViewport).toBe(false)
+    expect(oobReport.issues.some(i => i.code === 'BUFFER_VIEW_OUT_OF_BOUNDS')).toBe(true)
+    expect(() => assertSelfContainedPreviewAsset(oobGlb, 'oob.glb')).toThrow(/exceeds available buffer length/i)
+  })
 })
 
 describe('USDZ & USDA inspection', () => {
@@ -410,6 +464,27 @@ def Xform "Root"
     expect(() => inspectUSDZ(badCd.buffer, 'bad-cd.usdz')).toThrow(/exceeds archive size/i)
 
     expect(() => inspectAssetFile('notes.txt', 'hello world')).toThrow(SceneInspectionError)
+
+    // Declared entry count larger than actual central directory
+    const validZip = new Uint8Array(
+      buildZip([{ name: 'a.usda', data: new TextEncoder().encode('#usda 1.0\n') }]),
+    )
+    const eocdOffset = validZip.length - 22
+    new DataView(validZip.buffer).setUint16(eocdOffset + 10, 5, true)
+    expect(() => inspectUSDZ(validZip.buffer, 'short-cd.usdz')).toThrow(/declared entries/i)
+
+    // Local entry payload overlapping central directory
+    const overlapZip = new Uint8Array(
+      buildZip([{ name: 'a.usda', data: new TextEncoder().encode('#usda 1.0\n') }]),
+    )
+    const ovView = new DataView(overlapZip.buffer)
+    const cdStart = ovView.getUint32(overlapZip.length - 22 + 16, true)
+    ovView.setUint32(cdStart + 20, 999, true)
+    expect(() => inspectUSDZ(overlapZip.buffer, 'overlap.usdz')).toThrow(/central directory/i)
+
+    // Pre-read file size guard
+    expect(() => assertInspectFileSize('huge.usda', 32 * 1024 * 1024)).toThrow(/exceeds/i)
+    expect(() => assertInspectFileSize('empty.glb', 0)).toThrow(/empty/i)
   })
 })
 

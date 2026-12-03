@@ -332,7 +332,11 @@ export function presetSceneOperations(
           target: [...camera.target] as Vec3,
           fov: camera.fov,
         },
-        look: { ...preset.look },
+        look: {
+          ...preset.look,
+          studioPreset: preset.id,
+          clayOverride: preset.defaults.clayOverride,
+        },
       },
     },
   ]
@@ -363,6 +367,8 @@ export function resetStageOperations(
     warmth: DEFAULT_LOOK.warmth,
     vignette: DEFAULT_LOOK.vignette,
     stars: DEFAULT_LOOK.stars,
+    studioPreset: null,
+    clayOverride: false,
   }
   return [
     {

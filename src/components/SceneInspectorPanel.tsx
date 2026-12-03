@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import {
   SceneInspectionError,
+  assertInspectFileSize,
   formatBytes,
   inspectAssetFile,
   type InspectedNode,
@@ -107,6 +108,22 @@ export function SceneInspectorPanel({
   }, [pendingFile, inspectFilePayload, onClearPendingFile])
 
   const handleBrowserFile = async (file: File) => {
+    try {
+      assertInspectFileSize(file.name, file.size)
+    } catch (err) {
+      setSourceMode('file')
+      setReport(null)
+      setLoadedPayload(null)
+      if (err instanceof SceneInspectionError) {
+        setErrorState({ message: err.message, action: err.action })
+      } else {
+        setErrorState({
+          message: err instanceof Error ? err.message : String(err),
+          action: 'Choose a smaller supported file.',
+        })
+      }
+      return
+    }
     const lower = file.name.toLowerCase()
     const isText = lower.endsWith('.gltf') || lower.endsWith('.usda')
     const data = isText ? await file.text() : await file.arrayBuffer()
@@ -138,7 +155,11 @@ export function SceneInspectorPanel({
     const ext = loadedPayload.name.split('.').pop()?.toLowerCase() ?? ''
     if (ext !== 'glb' && ext !== 'gltf') return
     run(async () => {
+      const epoch = store.getDocumentEpoch()
       const objects = await importModel(loadedPayload.data, ext, loadedPayload.name)
+      if (store.getDocumentEpoch() !== epoch) {
+        throw new Error('The scene changed while preparing this asset; nothing was applied')
+      }
       store.edit([
         ...objects.textureAssets.map(asset => ({
           op: 'addTextureAsset' as const,

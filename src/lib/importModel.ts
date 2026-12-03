@@ -3,6 +3,7 @@ import { makeObject } from './scene'
 import { nodeTransform, disposeScene } from './threeScene'
 import { objectSchema } from './schemas.mjs'
 import { textureFromMap } from './textures'
+import { parseGlbChunks } from './sceneInspector'
 import type { SceneDocument, SceneObject } from '../types'
 
 export type ImportedModel = SceneObject[] & {
@@ -45,12 +46,13 @@ export function assertSelfContainedGLB(data: ArrayBuffer) {
     view.getUint32(16, true) !== 0x4e4f534a
   )
     throw new Error('Invalid GLB version 2 file')
-  const length = view.getUint32(12, true)
-  if (20 + length > data.byteLength) throw new Error('Truncated GLB JSON chunk')
-  const json = JSON.parse(
-    new TextDecoder().decode(new Uint8Array(data, 20, length)),
+  const { json } = parseGlbChunks(data, 'model.glb')
+  if (!json || typeof json !== 'object' || Array.isArray(json))
+    throw new Error('Invalid GLB version 2 file')
+  assertSelfContainedGltfJson(
+    json as Parameters<typeof assertSelfContainedGltfJson>[0],
+    'GLB',
   )
-  assertSelfContainedGltfJson(json, 'GLB')
 }
 
 export function assertSelfContainedGLTF(text: string) {

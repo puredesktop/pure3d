@@ -325,3 +325,91 @@ it('inspects the active live scene and loads/disposes a GLB preview cleanly', as
   expect(api.current!.hasGltfPreview!()).toBe(false)
   expect(api.current!.inspectLiveScene!().meshCount).toBe(1)
 })
+
+it('restores studio preset visual overrides on Undo, Redo, and saved-scene reopen', async () => {
+  await mount()
+  await runFrame()
+
+  await act(async () => {
+    api.current!.applyStudioPreset!('isometric-clay')
+  })
+  expect(api.current!.getStudioState!().activePresetId).toBe('isometric-clay')
+  expect(api.current!.getStudioState!().clayOverride).toBe(true)
+
+  const savedSnapshot = structuredClone(store.getDocument(true))
+
+  // Undo clears clayOverride and activePresetId in viewport state
+  await act(async () => {
+    store.history('undo')
+  })
+  expect(api.current!.getStudioState!().activePresetId).toBeNull()
+  expect(api.current!.getStudioState!().clayOverride).toBe(false)
+
+  // Redo restores isometric-clay visual overrides
+  await act(async () => {
+    store.history('redo')
+  })
+  expect(api.current!.getStudioState!().activePresetId).toBe('isometric-clay')
+  expect(api.current!.getStudioState!().clayOverride).toBe(true)
+
+  // Reopening a fresh scene clears preset; reopening saved scene restores it
+  await act(async () => {
+    store.replace(emptyScene('Fresh'))
+  })
+  expect(api.current!.getStudioState!().activePresetId).toBeNull()
+  expect(api.current!.getStudioState!().clayOverride).toBe(false)
+
+  await act(async () => {
+    store.replace(savedSnapshot)
+  })
+  expect(api.current!.getStudioState!().activePresetId).toBe('isometric-clay')
+  expect(api.current!.getStudioState!().clayOverride).toBe(true)
+})
+
+it('disposes preview geometry/materials on document replacement and rejects non-self-contained preview assets', async () => {
+  await mount()
+  await runFrame()
+  const { exportScene, disposeScene } = await import('../lib/threeScene')
+  const exported = await exportScene(store.getContentSnapshot(), 'glb', 0)
+
+  // Reject external-image glTF at preview loader boundary
+  await expect(
+    api.current!.loadGltfPreview!(
+      JSON.stringify({ asset: { version: '2.0' }, images: [{ uri: 'https://example.com/tex.png' }] }),
+      'remote.gltf',
+    ),
+  ).rejects.toThrow(/external/i)
+
+  const geomDispose = vi.spyOn(THREE.BufferGeometry.prototype, 'dispose')
+  await api.current!.loadGltfPreview!(exported.data as ArrayBuffer, 'preview.glb')
+  expect(api.current!.hasGltfPreview!()).toBe(true)
+
+  // Replacing the document must clear and dispose the preview so it cannot bleed into the new scene
+  geomDispose.mockClear()
+  await act(async () => {
+    store.replace(emptyScene('Next Document'))
+  })
+  expect(api.current!.hasGltfPreview!()).toBe(false)
+  expect(geomDispose).toHaveBeenCalled()
+
+  // disposeScene frees Line, LineLoop, InstancedMesh, and SkinnedMesh skeleton GPU resources
+  const container = new THREE.Group()
+  const line = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial())
+  const loop = new THREE.LineLoop(new THREE.BufferGeometry(), new THREE.LineBasicMaterial())
+  const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial(), 2)
+  const skinned = new THREE.SkinnedMesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial())
+  const bone = new THREE.Bone()
+  const skeleton = new THREE.Skeleton([bone])
+  skinned.bind(skeleton)
+  container.add(line, loop, inst, skinned)
+
+  const instSpy = vi.spyOn(inst, 'dispose')
+  const skelSpy = vi.spyOn(skeleton, 'dispose')
+  const lineGeoSpy = vi.spyOn(line.geometry, 'dispose')
+  const loopMatSpy = vi.spyOn(loop.material as THREE.Material, 'dispose')
+  disposeScene(container)
+  expect(instSpy).toHaveBeenCalledTimes(1)
+  expect(skelSpy).toHaveBeenCalledTimes(1)
+  expect(lineGeoSpy).toHaveBeenCalledTimes(1)
+  expect(loopMatSpy).toHaveBeenCalledTimes(1)
+})

@@ -29,6 +29,7 @@ import {
   isBlankCapture,
 } from '../lib/captureCheck'
 import {
+  assertSelfContainedPreviewAsset,
   inspectThreeScene,
   type SceneInspectionReport,
 } from '../lib/sceneInspector'
@@ -124,6 +125,7 @@ export const SceneViewport = memo(function SceneViewport({
     scene.add(axes)
     const rig = new LookRig(renderer, scene, camera)
     let document = store.getContentSnapshot()
+    let documentEpoch = store.getDocumentEpoch()
     const built = createSceneReconciler(document)
     scene.add(built.root)
     const previewGroup = new THREE.Group()
@@ -132,9 +134,12 @@ export const SceneViewport = memo(function SceneViewport({
     let previewClips: THREE.AnimationClip[] = []
     let previewToken = 0
     const clayMaterial = createClayMaterial()
+    const initialLook = resolveLook(document)
     let studioState: StudioStageState = {
       ...DEFAULT_STUDIO_STAGE_STATE,
-      exposure: resolveLook(document).exposure,
+      activePresetId: initialLook.studioPreset,
+      clayOverride: initialLook.clayOverride,
+      exposure: initialLook.exposure,
     }
     let stageBaseCamera: Shot | null = null
     let box: THREE.BoxHelper | null = null
@@ -289,12 +294,32 @@ export const SceneViewport = memo(function SceneViewport({
     }
     const refresh = () => {
       const state = store.getSnapshot()
+      const currentEpoch = store.getDocumentEpoch()
+      if (currentEpoch !== documentEpoch) {
+        documentEpoch = currentEpoch
+        previewToken += 1
+        disposeScene(previewGroup)
+        previewGroup.clear()
+        previewClips = []
+        stageBaseCamera = null
+        studioState = {
+          ...studioState,
+          turntableEnabled: false,
+          stageRotationDeg: 0,
+        }
+      }
       if (document !== state.scene) {
         vertices?.dispose()
         vertices = null
         document = state.scene
         built.reconcile(document, state.time)
-        studioState = { ...studioState, exposure: resolveLook(document).exposure }
+        const resolvedLook = resolveLook(document)
+        studioState = {
+          ...studioState,
+          activePresetId: resolvedLook.studioPreset,
+          clayOverride: resolvedLook.clayOverride,
+          exposure: resolvedLook.exposure,
+        }
         watchTextures()
         // Refresh editor helpers, while leaving the reconciled scene nodes intact.
         selectedId = null
@@ -585,12 +610,14 @@ export const SceneViewport = memo(function SceneViewport({
         )
       },
       loadGltfPreview: async (data, sourceName) => {
+        assertSelfContainedPreviewAsset(data, sourceName)
         const token = ++previewToken
+        const loadEpoch = store.getDocumentEpoch()
         const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js')
         const loaded = await new GLTFLoader().parseAsync(data, '')
-        if (disposed || token !== previewToken) {
+        if (disposed || token !== previewToken || store.getDocumentEpoch() !== loadEpoch) {
           disposeScene(loaded.scene)
-          throw new Error('Preview cancelled because another model was loaded or viewport closed')
+          throw new Error('Preview cancelled because another model was loaded, the document changed, or viewport closed')
         }
         disposeScene(previewGroup)
         previewGroup.clear()

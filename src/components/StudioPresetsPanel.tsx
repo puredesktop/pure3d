@@ -201,7 +201,12 @@ export function StudioPresetsPanel({
           label="Matte clay override"
           aria-label="Matte clay override"
           checked={studioState.clayOverride}
-          onChange={clayOverride => updateControls({ clayOverride })}
+          onChange={clayOverride => {
+            updateControls({ clayOverride })
+            run(() => {
+              store.edit([{ op: 'settings', settings: { look: { clayOverride } } }])
+            })
+          }}
         />
         <p className="muted studio-toggle-hint">
           <Layers size={11} aria-hidden="true" />

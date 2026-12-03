@@ -120,10 +120,12 @@ function disposeSkyScene(scene: THREE.Scene) {
  * How a scene is lit and finished. A scene's settings.look names what it wants; everything it leaves out comes from
  * these defaults, so a scene with no look still has soft studio light, a sun with soft shadows and ambient occlusion.
  */
-export type Look = Required<Omit<NonNullable<SceneDocument['settings']['look']>, 'sunColor' | 'fogColor' | 'focusDistance'>> & {
+export type Look = Required<Omit<NonNullable<SceneDocument['settings']['look']>, 'sunColor' | 'fogColor' | 'focusDistance' | 'studioPreset' | 'clayOverride'>> & {
   sunColor: string | null
   fogColor: string | null
   focusDistance: number
+  studioPreset: 'product-turntable' | 'isometric-clay' | 'dramatic-key' | 'soft-editorial' | null
+  clayOverride: boolean
 }
 export const DEFAULT_LOOK: Look = {
   environment: 'studio',
@@ -148,6 +150,8 @@ export const DEFAULT_LOOK: Look = {
   warmth: 0,
   vignette: 0,
   stars: 0.6,
+  studioPreset: null,
+  clayOverride: false,
 }
 
 export function resolveLook(document: SceneDocument): Look {

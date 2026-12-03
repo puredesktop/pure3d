@@ -99,6 +99,29 @@ export function formatBytes(bytes: number | null): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
+export function assertInspectFileSize(name: string, sizeBytes: number): void {
+  if (sizeBytes === 0) {
+    throw new SceneInspectionError(
+      'EMPTY_FILE',
+      `"${name}" is empty (0 bytes).`,
+      'Choose a non-empty .gltf, .glb, .usdz, or .usda file.',
+    )
+  }
+  const lower = name.toLowerCase()
+  const limit = lower.endsWith('.usda')
+    ? MAX_USDA_TEXT_BYTES
+    : lower.endsWith('.gltf')
+    ? MAX_GLTF_JSON_BYTES
+    : MAX_INSPECT_FILE_BYTES
+  if (sizeBytes > limit) {
+    throw new SceneInspectionError(
+      'FILE_TOO_LARGE',
+      `"${name}" (${formatBytes(sizeBytes)}) exceeds the ${formatBytes(limit)} inspection limit.`,
+      `Reduce the file size below ${formatBytes(limit)} before inspecting.`,
+    )
+  }
+}
+
 function round3(value: number): number {
   return Math.round(value * 1000) / 1000
 }
@@ -270,11 +293,45 @@ export function inspectGLTFJson(
     const sample = externalResources.slice(0, 3).join(', ')
     const extra = externalResources.length > 3 ? ` (+${externalResources.length - 3} more)` : ''
     issues.push({
-      severity: hasExternalBuffer ? 'error' : 'warning',
+      severity: 'error',
       code: 'EXTERNAL_RESOURCES',
       message: `References external ${hasExternalBuffer ? 'buffer/asset' : 'image'} file(s): ${sample}${extra}.`,
       action: 'Pack external buffers and textures into a self-contained .glb or inline data URIs to load in the viewport.',
     })
+  }
+
+  // Validate embedded GLB BIN & bufferView ranges so out-of-bounds views cannot pass as loadable
+  const rawBufferViews = Array.isArray(json.bufferViews) ? json.bufferViews : []
+  for (let i = 0; i < rawBufferViews.length; i++) {
+    const bv = rawBufferViews[i]
+    if (!isPlainObject(bv)) continue
+    const bufIndex = asNonNegativeInt(bv.buffer)
+    const byteOffset = bv.byteOffset === undefined ? 0 : asNonNegativeInt(bv.byteOffset)
+    const byteLength = asNonNegativeInt(bv.byteLength)
+    if (bufIndex === null || bufIndex >= rawBuffers.length || byteOffset === null || byteLength === null) {
+      issues.push({
+        severity: 'error',
+        code: 'INVALID_BUFFER_VIEW',
+        message: `glTF bufferView #${i} has an invalid buffer index or byte range.`,
+        action: 'Re-export the model from a glTF 2.0 compliant tool.',
+      })
+      break
+    }
+    const bufObj = isPlainObject(rawBuffers[bufIndex]) ? rawBuffers[bufIndex] : null
+    const declaredBufLen = bufObj ? asNonNegativeInt(bufObj.byteLength) : null
+    const availableLen =
+      context.format === 'GLB' && bufIndex === 0 && !bufObj?.uri
+        ? context.binChunkByteLength ?? 0
+        : declaredBufLen
+    if (availableLen !== null && (byteOffset > availableLen || byteLength > availableLen - byteOffset)) {
+      issues.push({
+        severity: 'error',
+        code: 'BUFFER_VIEW_OUT_OF_BOUNDS',
+        message: `glTF bufferView #${i} (offset ${byteOffset}, length ${byteLength}) exceeds available buffer length (${availableLen} bytes).`,
+        action: 'The binary buffer appears truncated or misaligned; re-export the asset.',
+      })
+      break
+    }
   }
 
   // Detect required extensions that standard GLTFLoader cannot decode without extra decoders
@@ -561,10 +618,17 @@ export function inspectGLTFJson(
   }
 }
 
-export function inspectGLB(
+export interface ParsedGlbContainer {
+  json: unknown
+  jsonByteLength: number
+  binChunkByteLength?: number
+  warnings: SceneInspectionIssue[]
+}
+
+export function parseGlbChunks(
   buffer: ArrayBuffer,
   sourceName = 'model.glb',
-): SceneInspectionReport {
+): ParsedGlbContainer {
   if (buffer.byteLength === 0) {
     throw new SceneInspectionError(
       'EMPTY_FILE',
@@ -622,9 +686,9 @@ export function inspectGLB(
     )
   }
 
-  const extraIssues: SceneInspectionIssue[] = []
+  const warnings: SceneInspectionIssue[] = []
   if (declaredLength < buffer.byteLength) {
-    extraIssues.push({
+    warnings.push({
       severity: 'warning',
       code: 'GLB_TRAILING_BYTES',
       message: `Contains ${buffer.byteLength - declaredLength} trailing byte(s) past the declared GLB length.`,
@@ -639,7 +703,7 @@ export function inspectGLB(
 
   while (offset < declaredLength) {
     if (chunkIndex >= MAX_GLB_CHUNKS) {
-      extraIssues.push({
+      warnings.push({
         severity: 'warning',
         code: 'TOO_MANY_GLB_CHUNKS',
         message: `Stopped scanning after ${MAX_GLB_CHUNKS} GLB chunks.`,
@@ -681,14 +745,25 @@ export function inspectGLB(
         )
       }
       jsonBytes = new Uint8Array(buffer, payloadOffset, chunkLength)
+    } else if (chunkType === GLB_CHUNK_JSON) {
+      throw new SceneInspectionError(
+        'DUPLICATE_GLB_JSON_CHUNK',
+        `Duplicate GLB JSON chunk found at byte offset ${offset}.`,
+        'GLB files may contain only one JSON chunk; re-export the asset cleanly.',
+      )
     } else if (chunkType === GLB_CHUNK_BIN) {
-      if (binChunkByteLength === undefined) {
-        binChunkByteLength = chunkLength
+      if (binChunkByteLength !== undefined) {
+        throw new SceneInspectionError(
+          'DUPLICATE_GLB_BIN_CHUNK',
+          `Duplicate GLB BIN chunk found at byte offset ${offset}.`,
+          'GLB files may contain at most one BIN chunk; re-export the asset cleanly.',
+        )
       }
+      binChunkByteLength = chunkLength
     }
 
     if (chunkLength % 4 !== 0) {
-      extraIssues.push({
+      warnings.push({
         severity: 'warning',
         code: 'GLB_CHUNK_UNALIGNED',
         message: `GLB chunk #${chunkIndex} length (${chunkLength}) is not 4-byte aligned.`,
@@ -718,13 +793,53 @@ export function inspectGLB(
     )
   }
 
-  return inspectGLTFJson(parsed, {
+  return {
+    json: parsed,
+    jsonByteLength: jsonBytes.byteLength,
+    binChunkByteLength,
+    warnings,
+  }
+}
+
+export function inspectGLB(
+  buffer: ArrayBuffer,
+  sourceName = 'model.glb',
+): SceneInspectionReport {
+  const container = parseGlbChunks(buffer, sourceName)
+  return inspectGLTFJson(container.json, {
     format: 'GLB',
     sourceName,
     fileSizeBytes: buffer.byteLength,
-    binChunkByteLength,
-    extraIssues,
+    binChunkByteLength: container.binChunkByteLength,
+    extraIssues: container.warnings,
   })
+}
+
+/**
+ * Enforce self-contained glTF/GLB policy at the viewport preview loader boundary.
+ * Rejects duplicate standard GLB chunks, out-of-bounds bufferViews, and any external
+ * non-data URI buffers or images before GLTFLoader parses the payload.
+ */
+export function assertSelfContainedPreviewAsset(
+  data: ArrayBuffer | string,
+  sourceName = 'model.glb',
+): SceneInspectionReport {
+  const report =
+    typeof data === 'string'
+      ? inspectGLTF(data, sourceName)
+      : data.byteLength >= 4 && new DataView(data).getUint32(0, true) === GLB_MAGIC
+      ? inspectGLB(data, sourceName)
+      : inspectGLTF(new TextDecoder('utf-8', { fatal: false }).decode(data), sourceName, data.byteLength)
+
+  const blocker = report.issues.find(issue => issue.severity === 'error')
+  if (blocker) {
+    throw new SceneInspectionError(
+      blocker.code,
+      blocker.message,
+      blocker.action ?? 'Ensure the glTF/GLB file is valid and self-contained.',
+    )
+  }
+  return report
 }
 
 export function inspectGLTF(
@@ -1203,11 +1318,11 @@ function scanZipEntries(buffer: ArrayBuffer, sourceName: string): { entries: Zip
       const localNameLen = view.getUint16(localHeaderOffset + 26, true)
       const localExtraLen = view.getUint16(localHeaderOffset + 28, true)
       const dataOffset = localHeaderOffset + 30 + localNameLen + localExtraLen
-      if (dataOffset > len || compSize > len - dataOffset) {
+      if (dataOffset > cdOffset || compSize > cdOffset - dataOffset) {
         throw new SceneInspectionError(
           'TRUNCATED_ZIP_ENTRY_DATA',
-          `Entry "${path}" data payload exceeds the end of "${sourceName}".`,
-          'The USDZ file is truncated; re-download or re-export it.',
+          `Entry "${path}" data payload extends into or past the central directory of "${sourceName}".`,
+          'The USDZ file is truncated or malformed; re-download or re-export it.',
         )
       }
 
@@ -1219,6 +1334,13 @@ function scanZipEntries(buffer: ArrayBuffer, sourceName: string): { entries: Zip
         dataOffset,
       })
       cursor += entryRecordLen
+    }
+    if (entries.length !== totalEntries) {
+      throw new SceneInspectionError(
+        'TRUNCATED_ZIP_CD',
+        `"${sourceName}" central directory ended after ${entries.length} of ${totalEntries} declared entries.`,
+        'The USDZ archive appears truncated or corrupted; re-export it.',
+      )
     }
   } else if (view.getUint32(0, true) === ZIP_LOCAL_SIG) {
     // Fallback: sequential local file header scan (strictly bounds checked)
