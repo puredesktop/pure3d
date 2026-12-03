@@ -263,3 +263,65 @@ it('commits a gizmo drag only when the handle actually moved the object', async 
   expect(store.getSnapshot().scene.keyframes).toHaveLength(3)
   expect(store.getSnapshot().scene.keyframes.find(k => k.time === 2)!.value[1]).toBe(1)
 })
+
+it('applies studio presets, restores materials after clay override render, and resets Camera & Stage cleanly', async () => {
+  await mount()
+  await runFrame()
+  const renderedScene = rendered.draw.mock.calls.at(-1)![0] as THREE.Scene
+  const mesh = renderedScene.getObjectByName(store.getSnapshot().scene.objects[0]!.id) as THREE.Mesh
+  const originalMaterial = mesh.material
+
+  let state!: ReturnType<NonNullable<ViewportAPI['applyStudioPreset']>>
+  await act(async () => {
+    state = api.current!.applyStudioPreset!('isometric-clay')
+  })
+  expect(state.activePresetId).toBe('isometric-clay')
+  expect(state.clayOverride).toBe(true)
+  expect(store.getContentSnapshot().settings.background).toBe('#dfe3e8')
+  expect(store.getCameraSnapshot().fov).toBe(18)
+
+  // Drawing with clay override must restore original mesh material right after draw
+  await runFrame()
+  expect(mesh.material).toBe(originalMaterial)
+
+  // Turning on turntable continues frames; turning off stops cleanly
+  await act(async () => {
+    state = api.current!.setStudioControls!({ turntableEnabled: true, turntableSpeedDeg: 30 })
+  })
+  expect(state.turntableEnabled).toBe(true)
+  await runFrame()
+  expect(jobs.size).toBe(1)
+
+  await act(async () => {
+    state = api.current!.resetStage!()
+  })
+  expect(state.activePresetId).toBeNull()
+  expect(state.clayOverride).toBe(false)
+  expect(state.turntableEnabled).toBe(false)
+  await runFrame()
+  expect(jobs.size).toBe(0)
+})
+
+it('inspects the active live scene and loads/disposes a GLB preview cleanly', async () => {
+  await mount()
+  await runFrame()
+  const live = api.current!.inspectLiveScene!()
+  expect(live.format).toBe('Pure3D Scene')
+  expect(live.meshCount).toBe(1)
+  expect(live.triangleCount).toBe(12)
+
+  // Export a minimal GLB and load it into the live preview group
+  const { exportScene } = await import('../lib/threeScene')
+  const exported = await exportScene(store.getContentSnapshot(), 'glb', 0)
+  const previewReport = await api.current!.loadGltfPreview!(exported.data as ArrayBuffer, 'preview.glb')
+  expect(api.current!.hasGltfPreview!()).toBe(true)
+  expect(previewReport.meshCount).toBe(1)
+
+  // Combined live inspection sees both active scene + preview mesh (not sky domes)
+  const combined = api.current!.inspectLiveScene!()
+  expect(combined.meshCount).toBe(2)
+
+  api.current!.clearGltfPreview!()
+  expect(api.current!.hasGltfPreview!()).toBe(false)
+  expect(api.current!.inspectLiveScene!().meshCount).toBe(1)
+})

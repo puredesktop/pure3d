@@ -6,25 +6,55 @@ import { Copy, Trash2, X, Diamond, Eye, EyeOff } from 'lucide-react'
 import { Choice, NumberField, ColorField } from './Controls'
 import { TextField } from '@purescience/platform-ui/components/common/inputs/TextField'
 import { ToggleSwitch } from '@purescience/platform-ui/components/common/inputs/ToggleSwitch'
-import { useSyncExternalStore } from 'react'
+import { useLayoutEffect, useRef, useSyncExternalStore } from 'react'
 import { descendants, pose, transformOperations } from '../lib/scene'
 import { MeshInspector } from './MeshInspector'
 import { MaterialInspector } from './MaterialInspector'
 import { GeneratorInspector, LookInspector } from './LookInspector'
+import { StudioPresetsPanel } from './StudioPresetsPanel'
+import {
+  SceneInspectorPanel,
+  type PendingInspectedFile,
+} from './SceneInspectorPanel'
 import { isGenerated } from '../lib/scene'
 import type { SceneStore, WorkspaceState } from '../lib/SceneStore'
 import type { SceneObject, Vec3, Operation } from '../types'
 import { useSceneState } from '../hooks/useSceneState'
 import { objectRefs } from '../lib/agentRefs'
+import type { ViewportAPI } from './SceneViewport'
+import {
+  DEFAULT_STUDIO_STAGE_STATE,
+  type StudioStageState,
+} from '../lib/studioPresets'
 
 const INSPECTOR_STATE = ['scene', 'selectedId', 'selectedVertex', 'time'] as const
+
+export type InspectorTab = 'properties' | 'studio' | 'inspect'
+
+const INSPECTOR_TABS: readonly InspectorTab[] = ['properties', 'studio', 'inspect']
+// One stable empty handle, so the panels' callbacks keep their identity when no viewport is passed.
+const EMPTY_VIEWPORT = { current: null } as React.RefObject<ViewportAPI | null>
 
 export function Inspector({
   store,
   run,
+  viewport,
+  activeTab = 'properties',
+  onTabChange,
+  studioState = DEFAULT_STUDIO_STAGE_STATE,
+  onStudioStateChange,
+  pendingInspectFile = null,
+  onClearPendingInspectFile,
 }: {
   store: SceneStore
   run: (action: () => unknown) => void
+  viewport?: React.RefObject<ViewportAPI | null>
+  activeTab?: InspectorTab
+  onTabChange?: (tab: InspectorTab) => void
+  studioState?: StudioStageState
+  onStudioStateChange?: (next: StudioStageState) => void
+  pendingInspectFile?: PendingInspectedFile | null
+  onClearPendingInspectFile?: () => void
 }) {
   const state = useSceneState(store, INSPECTOR_STATE)
   const object = state.scene.objects.find(o => o.id === state.selectedId)
@@ -33,21 +63,104 @@ export function Inspector({
     store.getCameraSnapshot,
   )
   const edit = (ops: Operation[]) => run(() => store.edit(ops))
+  const emptyViewportRef = EMPTY_VIEWPORT
+  const asideRef = useRef<HTMLElement>(null)
+  // Each tab opens at its top: the panel's scroll never carries over from a longer tab.
+  useLayoutEffect(() => {
+    if (asideRef.current) asideRef.current.scrollTop = 0
+  }, [activeTab])
+  const onTabKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!onTabChange) return
+    const index = INSPECTOR_TABS.indexOf(activeTab)
+    const last = INSPECTOR_TABS.length - 1
+    const next =
+      event.key === 'ArrowRight'
+        ? INSPECTOR_TABS[index === last ? 0 : index + 1]
+        : event.key === 'ArrowLeft'
+        ? INSPECTOR_TABS[index <= 0 ? last : index - 1]
+        : event.key === 'Home'
+        ? INSPECTOR_TABS[0]
+        : event.key === 'End'
+        ? INSPECTOR_TABS[last]
+        : undefined
+    if (!next) return
+    event.preventDefault()
+    onTabChange(next)
+    event.currentTarget
+      .querySelector<HTMLButtonElement>(`[data-inspector-tab="${next}"]`)
+      ?.focus()
+  }
+  const headingLabel =
+    activeTab === 'studio'
+      ? 'Camera & Lighting'
+      : activeTab === 'inspect'
+      ? 'Scene Inspector'
+      : object
+      ? 'Object'
+      : 'Scene'
   return (
     <aside
+      ref={asideRef}
       className="inspector"
-      {...(object ? objectRefs(object.id, object.name) : {})}
+      {...(object && activeTab === 'properties' ? objectRefs(object.id, object.name) : {})}
     >
-      <div className="panel-heading">
-        <SidebarSectionLabel>{object ? 'Object' : 'Scene'}</SidebarSectionLabel>
-        <ToolbarControl
-          aria-label="Close inspector"
-          onClick={() => store.workspace({ inspector: false })}
-        >
-          <X size={14} />
-        </ToolbarControl>
+      <div className="inspector-sticky-chrome">
+        <div className="panel-heading">
+          <SidebarSectionLabel>{headingLabel}</SidebarSectionLabel>
+          <ToolbarControl
+            aria-label="Close inspector"
+            onClick={() => store.workspace({ inspector: false })}
+          >
+            <X size={14} />
+          </ToolbarControl>
+        </div>
+        {onTabChange && (
+          <div
+            className="inspector-tabs"
+            role="tablist"
+            aria-label="Inspector sections"
+            onKeyDown={onTabKeyDown}
+          >
+            {(
+              [
+                { id: 'properties', label: object ? 'Object' : 'Scene' },
+                { id: 'studio', label: 'Studio' },
+                { id: 'inspect', label: 'Inspect' },
+              ] as const
+            ).map(tab => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === tab.id}
+                tabIndex={activeTab === tab.id ? 0 : -1}
+                data-inspector-tab={tab.id}
+                className="inspector-tab"
+                onClick={() => onTabChange(tab.id)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
-      {object ? (
+      {activeTab === 'studio' ? (
+        <StudioPresetsPanel
+          store={store}
+          viewport={viewport ?? emptyViewportRef}
+          studioState={studioState}
+          onStudioStateChange={onStudioStateChange ?? (() => {})}
+          run={run}
+        />
+      ) : activeTab === 'inspect' ? (
+        <SceneInspectorPanel
+          store={store}
+          viewport={viewport ?? emptyViewportRef}
+          pendingFile={pendingInspectFile}
+          onClearPendingFile={onClearPendingInspectFile}
+          run={run}
+        />
+      ) : object ? (
         <ObjectInspector
           key={object.id}
           object={object}

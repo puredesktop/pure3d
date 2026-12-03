@@ -11,6 +11,30 @@ export type ImportedModel = SceneObject[] & {
   droppedMaps: Set<string>
 }
 
+function assertSelfContainedGltfJson(json: {
+  buffers?: { uri?: string }[]
+  images?: { uri?: string }[]
+  skins?: unknown[]
+  animations?: unknown[]
+  meshes?: { primitives: { targets?: unknown[] }[] }[]
+}, kind: 'GLB' | 'glTF') {
+  for (const resource of [...(json.buffers ?? []), ...(json.images ?? [])])
+    if (resource.uri && !resource.uri.startsWith('data:'))
+      throw new Error(
+        `${kind} must be self-contained; external resource URLs are unsupported`,
+      )
+  if (
+    json.skins?.length ||
+    json.animations?.length ||
+    json.meshes?.some(m =>
+      m.primitives.some(p => p.targets?.length),
+    )
+  )
+    throw new Error(
+      `Import supports static ${kind} geometry. Rigs, morphs and existing animation clips are unsupported.`,
+    )
+}
+
 export function assertSelfContainedGLB(data: ArrayBuffer) {
   const view = new DataView(data)
   if (
@@ -26,21 +50,25 @@ export function assertSelfContainedGLB(data: ArrayBuffer) {
   const json = JSON.parse(
     new TextDecoder().decode(new Uint8Array(data, 20, length)),
   )
-  for (const resource of [...(json.buffers ?? []), ...(json.images ?? [])])
-    if (resource.uri && !resource.uri.startsWith('data:'))
-      throw new Error(
-        'GLB must be self-contained; external resource URLs are unsupported',
-      )
-  if (
-    json.skins?.length ||
-    json.animations?.length ||
-    json.meshes?.some((m: { primitives: { targets?: unknown[] }[] }) =>
-      m.primitives.some(p => p.targets?.length),
-    )
+  assertSelfContainedGltfJson(json, 'GLB')
+}
+
+export function assertSelfContainedGLTF(text: string) {
+  let json: unknown
+  try {
+    json = JSON.parse(text)
+  } catch {
+    throw new Error('Invalid glTF JSON file')
+  }
+  if (!json || typeof json !== 'object' || Array.isArray(json))
+    throw new Error('Invalid glTF version 2 file')
+  const doc = json as { asset?: { version?: string } }
+  if (!doc.asset?.version?.startsWith('2.'))
+    throw new Error('Invalid glTF version 2 file')
+  assertSelfContainedGltfJson(
+    json as Parameters<typeof assertSelfContainedGltfJson>[0],
+    'glTF',
   )
-    throw new Error(
-      'Import supports static GLB geometry. Rigs, morphs and existing animation clips are unsupported.',
-    )
 }
 export function objectsFromModel(
   root: THREE.Object3D,
@@ -168,7 +196,17 @@ export async function importModel(
     const loaded = await new GLTFLoader().parseAsync(data, '')
     root = loaded.scene
     textures = loaded.parser.getDependencies('texture')
-  } else throw new Error('Choose an OBJ, STL or static self-contained GLB file')
+  } else if (extension === 'gltf') {
+    const text =
+      typeof data === 'string'
+        ? data
+        : new TextDecoder('utf-8').decode(new Uint8Array(data))
+    assertSelfContainedGLTF(text)
+    const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js')
+    const loaded = await new GLTFLoader().parseAsync(text, '')
+    root = loaded.scene
+    textures = loaded.parser.getDependencies('texture')
+  } else throw new Error('Choose an OBJ, STL or static self-contained GLB/glTF file')
   try {
     if (textures && (await textures).some(texture => !texture))
       throw new Error(
