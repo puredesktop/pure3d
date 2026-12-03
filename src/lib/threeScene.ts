@@ -287,31 +287,56 @@ export function updatePose(
   aimLights(objects.values())
 }
 export function disposeScene(root: THREE.Object3D) {
+  const geometries = new Set<THREE.BufferGeometry>()
+  const materials = new Set<THREE.Material>()
+  const textures = new Set<THREE.Texture>()
+  const skeletons = new Set<THREE.Skeleton>()
   root.traverse(node => {
+    if (node instanceof THREE.InstancedMesh) {
+      node.dispose()
+    }
+    if (node instanceof THREE.SkinnedMesh && node.skeleton) {
+      skeletons.add(node.skeleton)
+    }
     if (
       node instanceof THREE.Mesh ||
-      node instanceof THREE.LineSegments ||
+      node instanceof THREE.Line ||
       node instanceof THREE.Points
     ) {
-      if (!node.geometry.userData.shared) node.geometry.dispose()
-      const materials = Array.isArray(node.material)
+      if (node.geometry && !node.geometry.userData?.shared) {
+        geometries.add(node.geometry)
+      }
+      const nodeMaterials = Array.isArray(node.material)
         ? node.material
-        : [node.material]
-      for (const material of materials) {
-        if (material.userData.shared) continue
-        for (const value of Object.values(material))
-          if (value instanceof THREE.Texture && !value.userData.shared) {
-            value.dispose()
-            if (
-              typeof ImageBitmap !== 'undefined' &&
-              value.image instanceof ImageBitmap
-            )
-              value.image.close()
+        : node.material
+        ? [node.material]
+        : []
+      for (const material of nodeMaterials) {
+        if (!material || material.userData?.shared) continue
+        materials.add(material)
+        for (const value of Object.values(material)) {
+          if (value instanceof THREE.Texture && !value.userData?.shared) {
+            textures.add(value)
           }
-        material.dispose()
+        }
       }
     }
   })
+  const closedBitmaps = new Set<ImageBitmap>()
+  for (const skeleton of skeletons) skeleton.dispose()
+  for (const texture of textures) {
+    texture.dispose()
+    if (
+      typeof ImageBitmap !== 'undefined' &&
+      texture.image instanceof ImageBitmap &&
+      !closedBitmaps.has(texture.image)
+    ) {
+      closedBitmaps.add(texture.image)
+      texture.image.close()
+    }
+  }
+  for (const material of materials) material.dispose()
+  for (const geometry of geometries) geometry.dispose()
 }
 export function makeAnimation(
   document: SceneDocument,

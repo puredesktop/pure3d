@@ -64,15 +64,24 @@ import {
   Lightbulb,
   Presentation,
   ListTree,
+  Camera,
+  ScanSearch,
 } from 'lucide-react'
 import { GENERATORS } from '../lib/generatorSpecs.mjs'
 import { Choice } from './Controls'
 import { CompactShots } from './CompactShots'
-import { Inspector } from './Inspector'
+import { Inspector, type InspectorTab } from './Inspector'
+import type { PendingInspectedFile } from './SceneInspectorPanel'
 import { Timeline } from './Timeline'
 import { VideoExport } from './VideoExport'
 import { SceneViewport, type ViewportAPI } from './SceneViewport'
 import type { SceneStore } from '../lib/SceneStore'
+import {
+  DEFAULT_STUDIO_STAGE_STATE,
+  type StudioStageState,
+} from '../lib/studioPresets'
+import { resolveLook } from '../lib/look'
+import { assertInspectFileSize } from '../lib/sceneInspector'
 import { useSceneState } from '../hooks/useSceneState'
 import { starterScene, makeObject, parseScene } from '../lib/scene'
 import { importModel } from '../lib/importModel'
@@ -191,6 +200,13 @@ export function Workspace({
   // Both side panels start closed so the stage has the most room. Scene objects opens from its toolbar button; the
   // inspector opens from its button, or by itself the first time something is selected unless it was set by hand.
   const [outlineOpen, setOutlineOpen] = useState(false)
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('properties')
+  const [studioState, setStudioState] = useState<StudioStageState>(() => ({
+    ...DEFAULT_STUDIO_STAGE_STATE,
+    exposure: resolveLook(store.getContentSnapshot()).exposure,
+  }))
+  const [pendingInspectFile, setPendingInspectFile] = useState<PendingInspectedFile | null>(null)
+  const [fileDragOver, setFileDragOver] = useState(false)
   const inspectorSetByHand = useRef(false)
   compactRef.current = compact
   const document = useSceneDocument(store, ready, { held: useCallback(() => compactRef.current, []) })
@@ -290,6 +306,32 @@ export function Workspace({
     inspectorSetByHand.current = true
     if (window.innerWidth >= 1000) store.workspace({ inspector: true })
   }, [store, compact, state.selectedId])
+  // Keep studio controls in sync with scene document look changes (Undo/Redo, LookInspector, reopen).
+  useEffect(() => {
+    const resolved = resolveLook(state.scene)
+    setStudioState(prev =>
+      prev.exposure === resolved.exposure &&
+      prev.activePresetId === resolved.studioPreset &&
+      prev.clayOverride === resolved.clayOverride
+        ? prev
+        : {
+            ...prev,
+            exposure: resolved.exposure,
+            activePresetId: resolved.studioPreset,
+            clayOverride: resolved.clayOverride,
+          },
+    )
+  }, [state.scene])
+  const toggleInspectorTab = (tab: InspectorTab) => {
+    inspectorSetByHand.current = true
+    if (state.inspector && inspectorTab === tab) {
+      store.workspace({ inspector: false })
+    } else {
+      setInspectorTab(tab)
+      store.workspace({ inspector: true })
+    }
+  }
+  const clearPendingInspectFile = useCallback(() => setPendingInspectFile(null), [])
   useEffect(() => {
     // A held copy has no tab of its own to name.
     if (!ready || !doc.path || compact) return
@@ -527,6 +569,24 @@ export function Workspace({
         </div>
         <VideoExport store={store} />
         <ToolbarControl
+          aria-label="Studio presets"
+          title="Camera & Studio Lighting Presets"
+          aria-pressed={state.inspector && inspectorTab === 'studio'}
+          onClick={() => toggleInspectorTab('studio')}
+        >
+          <Camera size={15} />
+          <span className="toolbar-btn-label">Studio</span>
+        </ToolbarControl>
+        <ToolbarControl
+          aria-label="Scene inspector"
+          title="glTF / USDZ Quick Scene Inspector"
+          aria-pressed={state.inspector && inspectorTab === 'inspect'}
+          onClick={() => toggleInspectorTab('inspect')}
+        >
+          <ScanSearch size={15} />
+          <span className="toolbar-btn-label">Inspect</span>
+        </ToolbarControl>
+        <ToolbarControl
           aria-label="Toggle inspector"
           aria-pressed={state.inspector}
           onClick={() => {
@@ -575,6 +635,49 @@ export function Workspace({
         <div
           className="viewport-slot"
           {...withOpen(agentRefs({ path: doc.path }, state.scene.title.trim() || 'Scene'))}
+          data-file-drop={fileDragOver ? 'true' : undefined}
+          onDragOver={e => {
+            if (!e.dataTransfer.types.includes('Files')) return
+            e.preventDefault()
+            if (!fileDragOver) setFileDragOver(true)
+          }}
+          onDragLeave={e => {
+            // Moving between the stage's own children is not leaving it.
+            if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+            setFileDragOver(false)
+          }}
+          onDrop={e => {
+            setFileDragOver(false)
+            const file = e.dataTransfer.files?.[0]
+            if (!file) return
+            // A file dropped on the stage is never opened by the frame itself.
+            e.preventDefault()
+            const lower = file.name.toLowerCase()
+            if (
+              !(
+                lower.endsWith('.glb') ||
+                lower.endsWith('.gltf') ||
+                lower.endsWith('.usdz') ||
+                lower.endsWith('.usda')
+              )
+            ) {
+              onError(
+                new Error(
+                  `${file.name} can't be inspected. Drop a .glb, .gltf, .usdz or .usda file, or use Import for .obj, .stl and .pure3d.`,
+                ),
+              )
+              return
+            }
+            run(async () => {
+              assertInspectFileSize(file.name, file.size)
+              const isText = lower.endsWith('.gltf') || lower.endsWith('.usda')
+              const data = isText ? await file.text() : await file.arrayBuffer()
+              setPendingInspectFile({ name: file.name, data })
+              inspectorSetByHand.current = true
+              setInspectorTab('inspect')
+              store.workspace({ inspector: true })
+            })
+          }}
         >
           <SceneViewport store={store} api={viewport} onError={onError} lookingOnly={compact} />
           {!state.scene.objects.length && (
@@ -610,7 +713,19 @@ export function Workspace({
             </span>
           </div>
         </div>
-        {state.inspector && <Inspector store={store} run={run} />}
+        {state.inspector && (
+          <Inspector
+            store={store}
+            run={run}
+            viewport={viewport}
+            activeTab={inspectorTab}
+            onTabChange={setInspectorTab}
+            studioState={studioState}
+            onStudioStateChange={setStudioState}
+            pendingInspectFile={pendingInspectFile}
+            onClearPendingInspectFile={clearPendingInspectFile}
+          />
+        )}
       </div>
       <Timeline store={store} run={run} />
       {compact && <CompactShots store={store} viewport={viewport} />}
@@ -618,13 +733,14 @@ export function Workspace({
         ref={fileInput}
         hidden
         type="file"
-        accept=".pure3d,.obj,.stl,.glb"
+        accept=".pure3d,.obj,.stl,.glb,.gltf"
         aria-label="Import local file"
         onChange={e => {
           const file = e.target.files?.[0]
           e.target.value = ''
           if (!file) return
           run(async () => {
+            const epoch = store.getDocumentEpoch()
             const extension = file.name.split('.').pop()!.toLowerCase()
             if (extension === 'pure3d') {
               const scene = parseScene(JSON.parse(await file.text()))
@@ -634,12 +750,17 @@ export function Workspace({
               if (ready) lifecycle.markDirty()
             } else {
               const objects = await importModel(
-                extension === 'obj'
+                extension === 'obj' || extension === 'gltf'
                   ? await file.text()
                   : await file.arrayBuffer(),
                 extension,
                 file.name,
               )
+              if (store.getDocumentEpoch() !== epoch) {
+                throw new Error(
+                  'The scene changed while preparing this asset; nothing was applied',
+                )
+              }
               store.edit([
                 ...objects.textureAssets.map(asset => ({
                   op: 'addTextureAsset' as const,

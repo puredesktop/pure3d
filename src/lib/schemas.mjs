@@ -185,6 +185,11 @@ export const lookSchema = z
     contrast: z.number().min(0.5).max(1.5).optional(),
     warmth: z.number().min(-1).max(1).optional(),
     vignette: z.number().min(0).max(1).optional(),
+    studioPreset: z
+      .enum(['product-turntable', 'isometric-clay', 'dramatic-key', 'soft-editorial'])
+      .nullable()
+      .optional(),
+    clayOverride: z.boolean().optional(),
   })
   .strict()
 export const settingsSchema = z

@@ -3,12 +3,41 @@ import { makeObject } from './scene'
 import { nodeTransform, disposeScene } from './threeScene'
 import { objectSchema } from './schemas.mjs'
 import { textureFromMap } from './textures'
+import {
+  assertSelfContainedPreviewAsset,
+  parseGlbChunks,
+  parseGltfSafely,
+} from './sceneInspector'
 import type { SceneDocument, SceneObject } from '../types'
 
 export type ImportedModel = SceneObject[] & {
   textureAssets: SceneDocument['textureAssets']
   /** Texture maps other than base colour that the model had and the scene does not keep (normalMap, roughnessMap…). */
   droppedMaps: Set<string>
+}
+
+function assertSelfContainedGltfJson(json: {
+  buffers?: { uri?: string }[]
+  images?: { uri?: string }[]
+  skins?: unknown[]
+  animations?: unknown[]
+  meshes?: { primitives: { targets?: unknown[] }[] }[]
+}, kind: 'GLB' | 'glTF') {
+  for (const resource of [...(json.buffers ?? []), ...(json.images ?? [])])
+    if (resource.uri && !resource.uri.startsWith('data:'))
+      throw new Error(
+        `${kind} must be self-contained; external resource URLs are unsupported`,
+      )
+  if (
+    json.skins?.length ||
+    json.animations?.length ||
+    json.meshes?.some(m =>
+      m.primitives.some(p => p.targets?.length),
+    )
+  )
+    throw new Error(
+      `Import supports static ${kind} geometry. Rigs, morphs and existing animation clips are unsupported.`,
+    )
 }
 
 export function assertSelfContainedGLB(data: ArrayBuffer) {
@@ -21,26 +50,33 @@ export function assertSelfContainedGLB(data: ArrayBuffer) {
     view.getUint32(16, true) !== 0x4e4f534a
   )
     throw new Error('Invalid GLB version 2 file')
-  const length = view.getUint32(12, true)
-  if (20 + length > data.byteLength) throw new Error('Truncated GLB JSON chunk')
-  const json = JSON.parse(
-    new TextDecoder().decode(new Uint8Array(data, 20, length)),
+  const { json } = parseGlbChunks(data, 'model.glb')
+  if (!json || typeof json !== 'object' || Array.isArray(json))
+    throw new Error('Invalid GLB version 2 file')
+  assertSelfContainedGltfJson(
+    json as Parameters<typeof assertSelfContainedGltfJson>[0],
+    'GLB',
   )
-  for (const resource of [...(json.buffers ?? []), ...(json.images ?? [])])
-    if (resource.uri && !resource.uri.startsWith('data:'))
-      throw new Error(
-        'GLB must be self-contained; external resource URLs are unsupported',
-      )
-  if (
-    json.skins?.length ||
-    json.animations?.length ||
-    json.meshes?.some((m: { primitives: { targets?: unknown[] }[] }) =>
-      m.primitives.some(p => p.targets?.length),
-    )
+  assertSelfContainedPreviewAsset(data, 'model.glb')
+}
+
+export function assertSelfContainedGLTF(text: string) {
+  let json: unknown
+  try {
+    json = JSON.parse(text)
+  } catch {
+    throw new Error('Invalid glTF JSON file')
+  }
+  if (!json || typeof json !== 'object' || Array.isArray(json))
+    throw new Error('Invalid glTF version 2 file')
+  const doc = json as { asset?: { version?: string } }
+  if (!doc.asset?.version?.startsWith('2.'))
+    throw new Error('Invalid glTF version 2 file')
+  assertSelfContainedGltfJson(
+    json as Parameters<typeof assertSelfContainedGltfJson>[0],
+    'glTF',
   )
-    throw new Error(
-      'Import supports static GLB geometry. Rigs, morphs and existing animation clips are unsupported.',
-    )
+  assertSelfContainedPreviewAsset(text, 'model.gltf')
 }
 export function objectsFromModel(
   root: THREE.Object3D,
@@ -55,6 +91,11 @@ export function objectsFromModel(
   const droppedMaps = new Set<string>()
   Object.defineProperty(objects, 'droppedMaps', { value: droppedMaps, enumerable: false })
   const visit = (node: THREE.Object3D, parentId: string | null) => {
+    if (node instanceof THREE.InstancedMesh) {
+      throw new Error(
+        'Instanced meshes (EXT_mesh_gpu_instancing) cannot be converted to editable meshes; use viewport preview instead.',
+      )
+    }
     if (
       node instanceof THREE.SkinnedMesh ||
       node instanceof THREE.Line ||
@@ -152,30 +193,59 @@ export async function importModel(
   label = 'Imported model',
 ): Promise<ImportedModel> {
   let root: THREE.Object3D
+  let disposeRoots: THREE.Object3D[] = []
   let textures: Promise<unknown[]> | undefined
+  let revokeUrls: (() => void) | undefined
   if (extension === 'obj' && typeof data === 'string') {
     const { OBJLoader } = await import('three/addons/loaders/OBJLoader.js')
     root = new OBJLoader().parse(data)
+    disposeRoots = [root]
   } else if (extension === 'stl' && data instanceof ArrayBuffer) {
     const { STLLoader } = await import('three/addons/loaders/STLLoader.js')
     root = new THREE.Mesh(
       new STLLoader().parse(data),
       new THREE.MeshStandardMaterial(),
     )
+    disposeRoots = [root]
   } else if (extension === 'glb' && data instanceof ArrayBuffer) {
     assertSelfContainedGLB(data)
-    const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js')
-    const loaded = await new GLTFLoader().parseAsync(data, '')
+    const loaded = await parseGltfSafely(data)
     root = loaded.scene
+    disposeRoots = loaded.scenes
     textures = loaded.parser.getDependencies('texture')
-  } else throw new Error('Choose an OBJ, STL or static self-contained GLB file')
+    revokeUrls = loaded.revokePendingUrls
+  } else if (extension === 'gltf') {
+    const text =
+      typeof data === 'string'
+        ? data
+        : new TextDecoder('utf-8').decode(new Uint8Array(data))
+    assertSelfContainedGLTF(text)
+    const loaded = await parseGltfSafely(text)
+    root = loaded.scene
+    disposeRoots = loaded.scenes
+    textures = loaded.parser.getDependencies('texture')
+    revokeUrls = loaded.revokePendingUrls
+  } else throw new Error('Choose an OBJ, STL or static self-contained GLB/glTF file')
+  let decodedTextures: unknown[] = []
   try {
-    if (textures && (await textures).some(texture => !texture))
-      throw new Error(
-        'A GLB texture could not be decoded; the model was not imported',
-      )
+    if (textures) {
+      decodedTextures = await textures
+      if (decodedTextures.some(texture => !texture))
+        throw new Error(
+          'A GLB texture could not be decoded; the model was not imported',
+        )
+    }
     return objectsFromModel(root, label)
   } finally {
-    disposeScene(root)
+    revokeUrls?.()
+    for (const sceneRoot of disposeRoots) disposeScene(sceneRoot)
+    for (const tex of decodedTextures) {
+      if (tex instanceof THREE.Texture) {
+        tex.dispose()
+        if (typeof ImageBitmap !== 'undefined' && tex.image instanceof ImageBitmap) {
+          tex.image.close()
+        }
+      }
+    }
   }
 }

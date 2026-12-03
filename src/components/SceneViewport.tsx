@@ -28,6 +28,24 @@ import {
   decodeCapturePixels,
   isBlankCapture,
 } from '../lib/captureCheck'
+import {
+  assertSelfContainedPreviewAsset,
+  inspectThreeScene,
+  parseGltfSafely,
+  type SceneInspectionReport,
+} from '../lib/sceneInspector'
+import {
+  DEFAULT_STUDIO_STAGE_STATE,
+  computePresetCamera,
+  createClayMaterial,
+  getStudioPreset,
+  orbitCameraByAngle,
+  presetSceneOperations,
+  resetStageOperations,
+  withExposure,
+  type StudioPresetId,
+  type StudioStageState,
+} from '../lib/studioPresets'
 
 /** A still's shape and size (long edge in pixels), and a camera to take it from instead of the current one. */
 export type CaptureOptions = { aspect?: string; size?: number; view?: Shot }
@@ -38,6 +56,17 @@ export interface ViewportAPI {
   /** Width over height of the frame the editing camera shows. */
   aspect: () => number
   frame: () => void
+  inspectLiveScene?: () => SceneInspectionReport
+  loadGltfPreview?: (
+    data: ArrayBuffer | string,
+    sourceName: string,
+  ) => Promise<SceneInspectionReport>
+  clearGltfPreview?: () => void
+  hasGltfPreview?: () => boolean
+  applyStudioPreset?: (presetId: StudioPresetId) => StudioStageState
+  resetStage?: () => StudioStageState
+  setStudioControls?: (patch: Partial<StudioStageState>) => StudioStageState
+  getStudioState?: () => StudioStageState
 }
 export const SceneViewport = memo(function SceneViewport({
   store,
@@ -97,8 +126,23 @@ export const SceneViewport = memo(function SceneViewport({
     scene.add(axes)
     const rig = new LookRig(renderer, scene, camera)
     let document = store.getContentSnapshot()
+    let documentEpoch = store.getDocumentEpoch()
     const built = createSceneReconciler(document)
     scene.add(built.root)
+    const previewGroup = new THREE.Group()
+    previewGroup.name = 'Pure3D GLTF preview'
+    scene.add(previewGroup)
+    let previewClips: THREE.AnimationClip[] = []
+    let previewToken = 0
+    const clayMaterial = createClayMaterial()
+    const initialLook = resolveLook(document)
+    let studioState: StudioStageState = {
+      ...DEFAULT_STUDIO_STAGE_STATE,
+      activePresetId: initialLook.studioPreset,
+      clayOverride: initialLook.clayOverride,
+      exposure: initialLook.exposure,
+    }
+    let stageBaseCamera: Shot | null = null
     let box: THREE.BoxHelper | null = null
     let selectedId: string | null = null
     let vertices: VertexHandles | null = null
@@ -127,6 +171,25 @@ export const SceneViewport = memo(function SceneViewport({
       rig.setSize(Math.round(w), Math.round(h), ratio)
       composerSize = key
     }
+    const withClayOverride = <T,>(fn: () => T): T => {
+      if (!studioState.clayOverride) return fn()
+      const saved: Array<{ mesh: THREE.Mesh; material: THREE.Material | THREE.Material[] }> = []
+      const swap = (root: THREE.Object3D) => {
+        root.traverse(node => {
+          if (node instanceof THREE.Mesh && !node.userData?.helper) {
+            saved.push({ mesh: node, material: node.material })
+            node.material = clayMaterial
+          }
+        })
+      }
+      swap(built.root)
+      swap(previewGroup)
+      try {
+        return fn()
+      } finally {
+        for (const item of saved) item.mesh.material = item.material
+      }
+    }
     const renderView = (size: Size | null = viewSize()) => {
       if (!size) return
       const { width, height } = size
@@ -136,7 +199,7 @@ export const SceneViewport = memo(function SceneViewport({
       sizeComposer(w, h, renderer.getPixelRatio())
       renderer.setViewport((width - w) / 2, (height - h) / 2, w, h)
       renderer.setScissor((width - w) / 2, (height - h) / 2, w, h); renderer.setScissorTest(true)
-      rig.draw(true)
+      withClayOverride(() => rig.draw(true))
       if (overlay.children.some(helper => helper.visible)) {
         renderer.autoClear = false
         renderer.clearDepth()
@@ -152,7 +215,7 @@ export const SceneViewport = memo(function SceneViewport({
       camera.aspect = width / height; camera.updateProjectionMatrix()
       setLightMarkers(built.root, false)
       try {
-        return rig.still(width, height)
+        return withClayOverride(() => rig.still(width, height))
       } finally {
         setLightMarkers(built.root, !store.getSnapshot().cameraPreview)
         composerSize = ''
@@ -167,12 +230,33 @@ export const SceneViewport = memo(function SceneViewport({
       return ratio >= 1 ? { width: long, height: Math.round(long / ratio) } : { width: Math.round(long * ratio), height: long }
     }
     let lookKey: unknown[] = []
-    const applyLook = () => {
-      const background = resolveViewportBackground(document.settings.background, viewportTheme)
-      if (lookKey[0] === document && lookKey[1] === background) return
-      lookKey = [document, background]
+    const stageBounds = () => {
       built.root.updateMatrixWorld(true)
-      rig.apply(resolveLook(document), background, new THREE.Box3().setFromObject(built.root))
+      previewGroup.updateMatrixWorld(true)
+      const bounds = new THREE.Box3()
+      setLightMarkers(built.root, false)
+      try {
+        bounds.expandByObject(built.root)
+        if (previewGroup.children.length > 0) bounds.expandByObject(previewGroup)
+      } finally {
+        setLightMarkers(built.root, !store.getSnapshot().cameraPreview)
+      }
+      return bounds
+    }
+    const applyLook = (force = false) => {
+      const background = resolveViewportBackground(document.settings.background, viewportTheme)
+      const preset = studioState.activePresetId ? getStudioPreset(studioState.activePresetId) : null
+      const effectiveLook = withExposure(resolveLook(document), studioState.exposure)
+      if (
+        !force &&
+        lookKey[0] === document &&
+        lookKey[1] === background &&
+        lookKey[2] === studioState.activePresetId &&
+        lookKey[3] === effectiveLook.exposure &&
+        lookKey[4] === previewGroup.children.length
+      ) return
+      lookKey = [document, background, studioState.activePresetId, effectiveLook.exposure, previewGroup.children.length]
+      rig.apply(effectiveLook, background, stageBounds(), preset?.lights ?? null)
     }
     let disposed = false
     const watchTextures = () => {
@@ -211,11 +295,36 @@ export const SceneViewport = memo(function SceneViewport({
     }
     const refresh = () => {
       const state = store.getSnapshot()
+      const currentEpoch = store.getDocumentEpoch()
+      if (currentEpoch !== documentEpoch) {
+        documentEpoch = currentEpoch
+        previewToken += 1
+        disposeScene(previewGroup)
+        previewGroup.clear()
+        previewClips = []
+        stageBaseCamera = null
+        studioState = {
+          ...studioState,
+          turntableEnabled: false,
+          stageRotationDeg: 0,
+        }
+      }
       if (document !== state.scene) {
         vertices?.dispose()
         vertices = null
         document = state.scene
         built.reconcile(document, state.time)
+        const resolvedLook = resolveLook(document)
+        const presetChanged = resolvedLook.studioPreset !== studioState.activePresetId
+        studioState = {
+          ...studioState,
+          activePresetId: resolvedLook.studioPreset,
+          clayOverride: resolvedLook.clayOverride,
+          exposure: resolvedLook.exposure,
+          ...(presetChanged && resolvedLook.studioPreset !== 'product-turntable'
+            ? { turntableEnabled: false }
+            : {}),
+        }
         watchTextures()
         // Refresh editor helpers, while leaving the reconciled scene nodes intact.
         selectedId = null
@@ -475,11 +584,10 @@ export const SceneViewport = memo(function SceneViewport({
         if (state.cameraPreview) return
         updatePose(document, built.objects, state.time)
         built.root.updateMatrixWorld(true)
-        const node = state.selectedId
-          ? built.objects.get(state.selectedId)
-          : built.root
-        if (!node) return
-        const bounds = new THREE.Box3().setFromObject(node)
+        previewGroup.updateMatrixWorld(true)
+        const bounds = state.selectedId && built.objects.get(state.selectedId)
+          ? new THREE.Box3().setFromObject(built.objects.get(state.selectedId)!)
+          : stageBounds()
         if (bounds.isEmpty()) return
         const center = bounds.getCenter(new THREE.Vector3())
         const size = bounds.getSize(new THREE.Vector3()).length()
@@ -492,27 +600,186 @@ export const SceneViewport = memo(function SceneViewport({
         updateCamera()
         scheduleCameraPersistence()
       },
+      inspectLiveScene: () => {
+        const state = store.getSnapshot()
+        updatePose(document, built.objects, state.time)
+        const roots =
+          previewGroup.children.length > 0
+            ? [built.root, previewGroup]
+            : built.root
+        return inspectThreeScene(
+          roots,
+          document.title || 'Active Scene',
+          document,
+          previewClips.length > 0 ? previewClips : undefined,
+        )
+      },
+      loadGltfPreview: async (data, sourceName) => {
+        assertSelfContainedPreviewAsset(data, sourceName)
+        const token = ++previewToken
+        const loadEpoch = store.getDocumentEpoch()
+        const loaded = await parseGltfSafely(data)
+        try {
+          await loaded.parser.getDependencies('texture').catch(() => [])
+        } finally {
+          loaded.revokePendingUrls()
+        }
+        if (disposed || token !== previewToken || store.getDocumentEpoch() !== loadEpoch) {
+          for (const sceneRoot of loaded.scenes) disposeScene(sceneRoot)
+          throw new Error('Preview cancelled because another model was loaded, the document changed, or viewport closed')
+        }
+        for (const altScene of loaded.scenes) {
+          if (altScene !== loaded.scene) disposeScene(altScene)
+        }
+        disposeScene(previewGroup)
+        previewGroup.clear()
+        loaded.scene.name = sourceName
+        loaded.scene.traverse(node => {
+          if (node instanceof THREE.Mesh) {
+            node.castShadow = true
+            node.receiveShadow = true
+          }
+        })
+        previewGroup.add(loaded.scene)
+        previewClips = loaded.animations ?? []
+        previewGroup.updateMatrixWorld(true)
+        const bounds = new THREE.Box3().setFromObject(previewGroup)
+        if (!bounds.isEmpty()) {
+          const center = bounds.getCenter(new THREE.Vector3())
+          const size = bounds.getSize(new THREE.Vector3()).length()
+          const dir = new THREE.Vector3(0.65, 0.38, 0.72).normalize()
+          orbit.target.copy(center)
+          camera.position.copy(center).addScaledVector(dir, Math.max(size * 1.45, 2))
+          orbit.update()
+          updateCamera()
+        }
+        applyLook(true)
+        invalidate()
+        return inspectThreeScene(previewGroup, sourceName, undefined, previewClips)
+      },
+      clearGltfPreview: () => {
+        previewToken += 1
+        disposeScene(previewGroup)
+        previewGroup.clear()
+        previewClips = []
+        applyLook(true)
+        invalidate()
+      },
+      hasGltfPreview: () => previewGroup.children.length > 0,
+      applyStudioPreset: presetId => {
+        const preset = getStudioPreset(presetId)
+        const state = store.getSnapshot()
+        updatePose(document, built.objects, state.time)
+        const bounds = stageBounds()
+        const { w, h } = frameArea(viewSize() ?? lastSize ?? FALLBACK_CAPTURE_SIZE)
+        const shot = computePresetCamera(preset, bounds, w / h)
+        stageBaseCamera = shot
+        studioState = {
+          activePresetId: presetId,
+          clayOverride: preset.defaults.clayOverride,
+          turntableEnabled: preset.defaults.turntable,
+          turntableSpeedDeg: preset.defaults.turntableSpeedDeg,
+          stageRotationDeg: 0,
+          exposure: preset.look.exposure ?? DEFAULT_STUDIO_STAGE_STATE.exposure,
+        }
+        store.edit(presetSceneOperations(preset, shot))
+        applyLook(true)
+        invalidate()
+        return { ...studioState }
+      },
+      resetStage: () => {
+        studioState = { ...DEFAULT_STUDIO_STAGE_STATE }
+        stageBaseCamera = null
+        store.edit(resetStageOperations())
+        applyLook(true)
+        invalidate()
+        return { ...studioState }
+      },
+      setStudioControls: patch => {
+        const prevRotation = studioState.stageRotationDeg
+        const next: StudioStageState = { ...studioState, ...patch }
+        if (patch.exposure !== undefined) {
+          next.exposure = Math.min(5, Math.max(0.05, Number.isFinite(patch.exposure) ? patch.exposure : studioState.exposure))
+        }
+        if (patch.turntableSpeedDeg !== undefined) {
+          next.turntableSpeedDeg = Math.min(180, Math.max(-180, Number.isFinite(patch.turntableSpeedDeg) ? patch.turntableSpeedDeg : studioState.turntableSpeedDeg))
+        }
+        if (patch.stageRotationDeg !== undefined && Number.isFinite(patch.stageRotationDeg)) {
+          const targetAngle = ((patch.stageRotationDeg % 360) + 360) % 360
+          next.stageRotationDeg = targetAngle
+          if (!stageBaseCamera) {
+            const currentCam = store.getCameraSnapshot()
+            stageBaseCamera = {
+              position: [...currentCam.position] as Vec3,
+              target: [...currentCam.target] as Vec3,
+              fov: currentCam.fov ?? camera.fov,
+            }
+          }
+          const delta = targetAngle - prevRotation
+          if (Math.abs(delta) > 1e-4 && !store.getSnapshot().cameraPreview) {
+            const rotated = orbitCameraByAngle(
+              {
+                position: camera.position.toArray() as Vec3,
+                target: orbit.target.toArray() as Vec3,
+                fov: camera.fov,
+              },
+              delta,
+            )
+            camera.position.fromArray(rotated.position)
+            orbit.target.fromArray(rotated.target)
+            orbit.update()
+            cameraSignature = JSON.stringify(rotated)
+            store.setCamera(rotated)
+          }
+        }
+        studioState = next
+        applyLook(true)
+        invalidate()
+        return { ...studioState }
+      },
+      getStudioState: () => ({ ...studioState }),
     }
     let previous = performance.now()
     let elapsed = 0
     let playingLastFrame = false
+    let turntableLastFrame = false
     const rendering = demandRenderer(() => {
       const now = performance.now()
-      const playing = store.getSnapshot().playing
-      if (playing && playingLastFrame) elapsed += Math.min((now - previous) / 1000, 0.1)
+      const state = store.getSnapshot()
+      const playing = state.playing
+      const spinning = studioState.turntableEnabled && !gizmo.dragging && !state.cameraPreview
+      const dt = Math.min(Math.max((now - previous) / 1000, 0), 0.1)
+      if (playing && playingLastFrame) elapsed += dt
       else elapsed = 0
       playingLastFrame = playing
+      if (spinning && turntableLastFrame && dt > 0 && studioState.turntableSpeedDeg !== 0) {
+        const deltaDeg = studioState.turntableSpeedDeg * dt
+        studioState.stageRotationDeg = (((studioState.stageRotationDeg + deltaDeg) % 360) + 360) % 360
+        const rotated = orbitCameraByAngle(
+          {
+            position: camera.position.toArray() as Vec3,
+            target: orbit.target.toArray() as Vec3,
+            fov: camera.fov,
+          },
+          deltaDeg,
+        )
+        camera.position.fromArray(rotated.position)
+        orbit.target.fromArray(rotated.target)
+        cameraSignature = JSON.stringify(rotated)
+        store.setCamera(rotated)
+      }
+      turntableLastFrame = spinning
       previous = now
       if (elapsed >= 1 / 30) {
         store.tick(elapsed)
         elapsed = 0
       }
-      const state = store.getSnapshot()
-      if (!gizmo.dragging) updatePose(document, built.objects, state.time)
+      const nextState = store.getSnapshot()
+      if (!gizmo.dragging) updatePose(document, built.objects, nextState.time)
       orbit.update()
       box?.update()
       renderView()
-      return store.getSnapshot().playing
+      return nextState.playing || (studioState.turntableEnabled && !gizmo.dragging && !nextState.cameraPreview)
     })
     invalidate = rendering.invalidate
     looking.current.apply = () => {
@@ -540,6 +807,10 @@ export const SceneViewport = memo(function SceneViewport({
       orbit.dispose()
       gizmo.dispose()
       vertices?.dispose()
+      previewToken += 1
+      disposeScene(previewGroup)
+      previewGroup.clear()
+      clayMaterial.dispose()
       built.dispose()
       rig.dispose()
       disposeScene(grid)

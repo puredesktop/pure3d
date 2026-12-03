@@ -11,6 +11,7 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js'
 import { CopyShader } from 'three/addons/shaders/CopyShader.js'
 import { GradePass, LightShaftsPass } from './finishing'
 import type { SceneDocument } from '../types'
+import type { StudioRigLights } from './studioPresets'
 
 /**
  * Ambient occlusion that leaves alpha-cut foliage out of its depth pass: drawn there as whole cards (the pass ignores
@@ -119,10 +120,12 @@ function disposeSkyScene(scene: THREE.Scene) {
  * How a scene is lit and finished. A scene's settings.look names what it wants; everything it leaves out comes from
  * these defaults, so a scene with no look still has soft studio light, a sun with soft shadows and ambient occlusion.
  */
-export type Look = Required<Omit<NonNullable<SceneDocument['settings']['look']>, 'sunColor' | 'fogColor' | 'focusDistance'>> & {
+export type Look = Required<Omit<NonNullable<SceneDocument['settings']['look']>, 'sunColor' | 'fogColor' | 'focusDistance' | 'studioPreset' | 'clayOverride'>> & {
   sunColor: string | null
   fogColor: string | null
   focusDistance: number
+  studioPreset: 'product-turntable' | 'isometric-clay' | 'dramatic-key' | 'soft-editorial' | null
+  clayOverride: boolean
 }
 export const DEFAULT_LOOK: Look = {
   environment: 'studio',
@@ -147,6 +150,8 @@ export const DEFAULT_LOOK: Look = {
   warmth: 0,
   vignette: 0,
   stars: 0.6,
+  studioPreset: null,
+  clayOverride: false,
 }
 
 export function resolveLook(document: SceneDocument): Look {
@@ -182,6 +187,8 @@ export class LookRig {
   readonly composer: EffectComposer
   private readonly sun = new THREE.DirectionalLight('#ffffff', 3)
   private readonly fill = new THREE.HemisphereLight('#ffffff', '#6b6153', 0.35)
+  private readonly studioFill = new THREE.DirectionalLight('#dce8f8', 0)
+  private readonly studioRim = new THREE.DirectionalLight('#ffffff', 0)
   private readonly sky = new Sky()
   private readonly night = new NightSky()
   private readonly pmrem: THREE.PMREMGenerator
@@ -211,7 +218,19 @@ export class LookRig {
     this.sun.shadow.mapSize.set(2048, 2048)
     this.sun.shadow.bias = -0.0004
     this.sun.shadow.normalBias = 0.02
-    scene.add(this.sun, this.sun.target, this.fill)
+    this.studioFill.name = 'Pure3D studio fill'
+    this.studioFill.visible = false
+    this.studioRim.name = 'Pure3D studio rim'
+    this.studioRim.visible = false
+    scene.add(
+      this.sun,
+      this.sun.target,
+      this.fill,
+      this.studioFill,
+      this.studioFill.target,
+      this.studioRim,
+      this.studioRim.target,
+    )
     this.sky.name = 'Pure3D sky'
     this.sky.scale.setScalar(4500)
     this.sky.frustumCulled = false
@@ -236,7 +255,7 @@ export class LookRig {
   }
 
   /** Light the scene for a look, a background colour and the bounds of what is in it. */
-  apply(look: Look, background: string, bounds: THREE.Box3) {
+  apply(look: Look, background: string, bounds: THREE.Box3, studioLights?: StudioRigLights | null) {
     this.look = look
     const centre = bounds.isEmpty() ? new THREE.Vector3() : bounds.getCenter(new THREE.Vector3())
     this.radius = bounds.isEmpty() ? 6 : Math.max(2, bounds.getBoundingSphere(new THREE.Sphere()).radius)
@@ -267,8 +286,34 @@ export class LookRig {
     if (uniforms.cloudDensity) uniforms.cloudDensity.value = 0.3 + look.clouds * 0.5
     this.scene.background = sky || night ? null : new THREE.Color(background)
     // A soft fill that keeps shadows from going black (the environment does most of this)
-    this.fill.color.copy(horizonColor(look, background)).lerp(new THREE.Color('#ffffff'), 0.5)
-    this.fill.intensity = 0.25 * look.environmentIntensity * (night ? 0.25 : 1)
+    if (studioLights) {
+      if (studioLights.hemisphereSky) this.fill.color.set(studioLights.hemisphereSky)
+      else this.fill.color.copy(horizonColor(look, background)).lerp(new THREE.Color('#ffffff'), 0.5)
+      if (studioLights.hemisphereGround) this.fill.groundColor.set(studioLights.hemisphereGround)
+      this.fill.intensity = studioLights.hemisphereIntensity ?? 0.25 * look.environmentIntensity
+      const fillDir = sunDirection(studioLights.fill.elevation, studioLights.fill.azimuth)
+      this.studioFill.color.set(studioLights.fill.color)
+      this.studioFill.intensity = studioLights.fill.intensity
+      this.studioFill.position.copy(centre).addScaledVector(fillDir, this.radius * 2.2)
+      this.studioFill.target.position.copy(centre)
+      this.studioFill.target.updateMatrixWorld()
+      this.studioFill.visible = studioLights.fill.intensity > 0
+      const rimDir = sunDirection(studioLights.rim.elevation, studioLights.rim.azimuth)
+      this.studioRim.color.set(studioLights.rim.color)
+      this.studioRim.intensity = studioLights.rim.intensity
+      this.studioRim.position.copy(centre).addScaledVector(rimDir, this.radius * 2.2)
+      this.studioRim.target.position.copy(centre)
+      this.studioRim.target.updateMatrixWorld()
+      this.studioRim.visible = studioLights.rim.intensity > 0
+    } else {
+      this.fill.color.copy(horizonColor(look, background)).lerp(new THREE.Color('#ffffff'), 0.5)
+      this.fill.groundColor.set('#6b6153')
+      this.fill.intensity = 0.25 * look.environmentIntensity * (night ? 0.25 : 1)
+      this.studioFill.intensity = 0
+      this.studioFill.visible = false
+      this.studioRim.intensity = 0
+      this.studioRim.visible = false
+    }
     // Reflections and ambient light from the sky or a studio
     const key = sky ? JSON.stringify([look.sunElevation, look.sunAzimuth, look.haze, look.clouds]) : night ? JSON.stringify(['night', look.sunElevation, look.sunAzimuth, look.haze]) : 'studio'
     if (key !== this.environmentKey) {
@@ -435,6 +480,10 @@ export class LookRig {
     this.sky.material.dispose()
     this.night.dispose()
     this.sun.shadow.dispose()
+    this.sun.dispose()
+    this.fill.dispose()
+    this.studioFill.dispose()
+    this.studioRim.dispose()
     this.room.traverse(node => {
       if (node instanceof THREE.Mesh) { node.geometry.dispose(); (node.material as THREE.Material).dispose() }
     })

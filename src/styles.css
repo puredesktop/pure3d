@@ -11,6 +11,17 @@
     --pure-chrome-accent,
     var(--platform-colors-accent, #6c88ad)
   );
+  /* Semantic colour is data meaning (an issue's severity), never identity: the accent stays for interaction. */
+  --scene-warning: var(--platform-colors-warning, #b7791f);
+  --scene-danger: var(--platform-colors-text-danger, #af4c45);
+  --scene-ok: var(--platform-colors-success, #3f8a5c);
+  --scene-font-ui: var(--platform-typography-font-family, Geist, sans-serif);
+  --scene-font-content: var(
+    --platform-typography-font-family-content,
+    'Source Sans 3',
+    sans-serif
+  );
+  --inspector-pad: 14px;
 }
 /* Sepia: the desk's warm paper, light side only. Surfaces already follow ui/look.ts's sepia --n-* through ROLES; the
    scene's own hairline and muted ink are restated here from those neutrals (read under body, where they resolve), so
@@ -375,7 +386,10 @@ button:focus-visible {
   min-width: 0;
   flex: none;
   overflow-y: auto;
-  padding: 0 14px 18px;
+  /* The panel keeps its scrollbar's room whether or not a tab is long enough to scroll, so switching tabs never
+     shifts the content sideways. */
+  scrollbar-gutter: stable;
+  padding: 0 var(--inspector-pad) 18px;
   border-left: 1px solid var(--scene-line);
   background: var(--glass-panel);
   backdrop-filter: var(--glass-blur);
@@ -392,6 +406,740 @@ button:focus-visible {
   -webkit-backdrop-filter: var(--glass-blur);
   padding-left: 0;
   padding-right: 0;
+}
+.inspector-sticky-chrome {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  /* Edge to edge whatever the panel's padding, so the bar never pokes past a narrow panel. */
+  margin: 0 calc(-1 * var(--inspector-pad)) 12px;
+  padding: 0 var(--inspector-pad);
+  background: var(--glass-panel-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border-bottom: 1px solid var(--scene-line);
+}
+.inspector-sticky-chrome .panel-heading {
+  position: static;
+  min-height: 36px;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.inspector-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0;
+  margin: 0 calc(-1 * var(--inspector-pad));
+  border-top: 1px solid var(--scene-line);
+}
+/* Straight-edged tabs: the chosen one takes the shared chosen fill and a flat underline drawn inside its box, so
+   choosing never changes a tab's size. */
+.inspector-tab {
+  height: 32px;
+  min-width: 0;
+  padding: 0 6px;
+  border: 0;
+  border-right: 1px solid var(--scene-line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--scene-muted);
+  font-family: var(--scene-font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.inspector-tab:last-child {
+  border-right: 0;
+}
+.inspector-tab:hover {
+  background: var(--n-hover, var(--glass-well));
+  color: var(--platform-colors-text);
+}
+.inspector-tab[aria-selected='true'] {
+  color: var(--platform-colors-text);
+  background: var(--p-chosen, var(--glass-well));
+  box-shadow: inset 0 -2px 0 var(--scene-accent);
+}
+.inspector-tab:focus-visible,
+.qi-source-tab:focus-visible {
+  outline-offset: -2px;
+}
+.studio-panel,
+.quick-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 2px;
+  min-width: 0;
+}
+.studio-panel-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.studio-intro {
+  margin: 0;
+}
+/* Section labels inside the new panels read like the inspector's own: 11/700 uppercase, muted. */
+.studio-panel > [data-chrome='section-label'],
+.qi-section > [data-chrome='section-label'] {
+  display: block;
+  margin: 6px 0 0;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0;
+  text-transform: uppercase;
+  color: var(--scene-muted);
+}
+.qi-section > [data-chrome='section-label'] {
+  margin: 0;
+}
+/* Straight edges for every control the two panels own (the shared toggle keeps its own shape). */
+.inspector .studio-panel [data-chrome='toolbar-control'],
+.inspector .quick-inspector [data-chrome='toolbar-control'] {
+  border-radius: 0;
+}
+/* Reset is a quiet secondary: outlined, muted, never louder than the presets it undoes. */
+.inspector .studio-panel .studio-reset-btn[data-chrome='toolbar-control'] {
+  width: 100%;
+  justify-content: center;
+  border: 1px solid var(--scene-line);
+  background: transparent;
+  color: var(--scene-muted);
+  font-weight: 500;
+}
+.inspector .studio-panel .studio-reset-btn[data-chrome='toolbar-control']:hover {
+  background: var(--n-hover, var(--glass-well));
+  color: var(--platform-colors-text);
+}
+.studio-preset-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+.studio-preset-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  width: 100%;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--scene-line);
+  border-radius: 0;
+  background: var(--n-sheet, var(--glass-panel));
+  color: inherit;
+  text-align: left;
+  font-family: var(--scene-font-ui);
+}
+.studio-preset-card:hover {
+  background: var(--n-hover, var(--glass-well));
+}
+/* The chosen preset: the shared chosen fill and a full hairline in the accent, no edge stripe. */
+.studio-preset-card[aria-pressed='true'] {
+  background: var(--p-chosen, var(--glass-well));
+  box-shadow: var(--p-chosen-edge, none);
+  border-color: var(--scene-accent);
+}
+.studio-preset-card:focus-visible {
+  outline-offset: -2px;
+}
+.studio-preset-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.studio-preset-name {
+  font-size: 13px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.studio-swatches {
+  display: inline-flex;
+  gap: 2px;
+  flex: none;
+}
+.studio-swatch {
+  width: 11px;
+  height: 11px;
+  border: 1px solid var(--scene-line);
+  border-radius: 0;
+}
+.studio-preset-tagline {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--scene-muted);
+}
+.studio-preset-meta {
+  font-size: 11px;
+  color: var(--scene-muted);
+  font-variant-numeric: tabular-nums;
+  text-transform: none;
+}
+.studio-control-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.studio-slider-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.studio-slider-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--scene-muted);
+}
+.studio-slider-value {
+  min-width: 4.5em;
+  text-align: right;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.studio-range {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--scene-accent);
+}
+.studio-range:focus-visible {
+  outline: 2px solid var(--scene-accent);
+  outline-offset: 2px;
+}
+.studio-range:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+.studio-toggle-row {
+  border-top: 1px solid var(--scene-line);
+  padding-top: 4px;
+}
+.studio-speed-block {
+  margin-bottom: 8px;
+}
+.studio-speed-block[aria-disabled='true'] .studio-slider-value {
+  color: var(--scene-muted);
+}
+.studio-toggle-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: -4px 0 4px;
+  font-size: 11px;
+}
+.studio-toggle-hint svg {
+  flex: none;
+  margin-top: 2px;
+}
+.qi-source-bar {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  border: 1px solid var(--scene-line);
+  border-radius: 0;
+}
+.qi-source-tab {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-right: 1px solid var(--scene-line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--scene-muted);
+  font-family: var(--scene-font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.qi-source-tab:hover {
+  background: var(--n-hover, var(--glass-well));
+  color: var(--platform-colors-text);
+}
+.qi-source-tab[aria-selected='true'] {
+  color: var(--platform-colors-text);
+  background: var(--p-chosen, var(--glass-well));
+  box-shadow: var(--p-chosen-edge, none);
+}
+.qi-dropzone {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 8px 10px;
+  padding: 10px;
+  border: 1px dashed var(--scene-line);
+  border-radius: 0;
+  background: var(--n-panel, var(--glass-well));
+  font-size: 12px;
+}
+.qi-dropzone > svg {
+  margin-top: 1px;
+  color: var(--scene-muted);
+}
+.qi-dropzone > .qi-pick-btn {
+  grid-column: 1 / -1;
+  justify-self: start;
+}
+.qi-dropzone.is-dragover {
+  border-style: solid;
+  border-color: var(--scene-accent);
+  background: var(--p-chosen, var(--glass-well));
+}
+.qi-dropzone-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.qi-dropzone-copy strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+.qi-dropzone-copy span {
+  color: var(--scene-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.qi-pick-btn,
+.qi-inline-action,
+.qi-primary-btn,
+.qi-secondary-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--scene-line);
+  border-radius: 0;
+  background: var(--n-sheet, var(--glass-panel));
+  color: inherit;
+  font-family: var(--scene-font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.qi-pick-btn:hover,
+.qi-inline-action:hover,
+.qi-secondary-btn:hover {
+  background: var(--n-hover, var(--glass-well));
+}
+.qi-primary-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  border-color: var(--scene-accent);
+  background: var(--scene-accent);
+  color: var(--platform-colors-text-on-accent, #ffffff);
+}
+.qi-primary-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--scene-accent) 88%, var(--platform-colors-text, #000));
+}
+.qi-secondary-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.qi-preview-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 6px 6px 10px;
+  border: 1px solid var(--scene-accent);
+  border-radius: 0;
+  background: var(--p-chosen, var(--glass-well));
+  font-size: 12px;
+}
+.qi-preview-banner > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qi-preview-banner .qi-inline-action {
+  flex: none;
+}
+.qi-report {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.qi-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--scene-line);
+  border-radius: 0;
+  background: var(--n-panel, var(--glass-well));
+}
+.qi-summary-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.qi-summary-title strong {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qi-format-badge {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--scene-line);
+  border-radius: 0;
+  color: var(--scene-muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0;
+  text-transform: uppercase;
+}
+.qi-summary-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--scene-muted);
+  font-variant-numeric: tabular-nums;
+}
+.qi-generator {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qi-load-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.qi-issues {
+  gap: 6px;
+}
+.qi-issues-summary {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--scene-muted);
+  font-variant-numeric: tabular-nums;
+}
+.qi-issues-clear {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--scene-muted);
+}
+.qi-issues-clear svg {
+  flex: none;
+  color: var(--scene-ok);
+}
+/* A flagged issue: a full straight hairline and a faint wash in its severity's colour, no edge stripe. The colour
+   means severity only; the message and its fix carry the ink. */
+.qi-issue-card {
+  --qi-issue-tone: var(--scene-warning);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--qi-issue-tone) 40%, var(--scene-line));
+  border-radius: 0;
+  background: color-mix(in srgb, var(--qi-issue-tone) 7%, var(--n-panel, transparent));
+  font-size: 12px;
+}
+.qi-issue-card.is-error {
+  --qi-issue-tone: var(--scene-danger);
+}
+.qi-issue-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.qi-issue-head svg {
+  flex: none;
+  color: var(--qi-issue-tone);
+}
+.qi-issue-head strong {
+  font-weight: 700;
+}
+.qi-issue-msg,
+.qi-issue-action {
+  margin: 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.qi-issue-action {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--scene-muted);
+  font-size: 12px;
+}
+.qi-issue-fix {
+  flex: none;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--platform-colors-text);
+}
+.qi-issue-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.qi-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--scene-line);
+  border-left: 1px solid var(--scene-line);
+}
+.qi-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 8px;
+  border-right: 1px solid var(--scene-line);
+  border-bottom: 1px solid var(--scene-line);
+  min-width: 0;
+}
+.qi-stat-value {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qi-stat-label {
+  font-size: 11px;
+  color: var(--scene-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qi-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.qi-bounds-grid {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--scene-line);
+  border-radius: 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.qi-bounds-grid > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.qi-bounds-k {
+  color: var(--scene-muted);
+  flex: none;
+}
+.qi-bounds-v {
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.qi-material-list,
+.qi-asset-list,
+.qi-notes-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+.qi-material-list,
+.qi-asset-list {
+  border: 1px solid var(--scene-line);
+  border-radius: 0;
+  max-height: 180px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scene-line) transparent;
+}
+.qi-material-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--scene-line);
+  min-width: 0;
+}
+.qi-material-row:last-child,
+.qi-asset-row:last-child {
+  border-bottom: 0;
+}
+.qi-swatch {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border: 1px solid var(--scene-line);
+}
+.qi-material-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+.qi-material-name {
+  font-size: 12px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qi-material-pbr {
+  font-size: 11px;
+  color: var(--scene-muted);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qi-asset-row {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--scene-line);
+  font-size: 12px;
+  min-width: 0;
+}
+.qi-asset-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qi-asset-meta {
+  font-size: 11px;
+  color: var(--scene-muted);
+}
+.qi-tree {
+  border: 1px solid var(--scene-line);
+  border-radius: 0;
+  max-height: 220px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scene-line) transparent;
+  padding: 4px 0;
+}
+.qi-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding-right: 8px;
+  font-size: 12px;
+}
+.qi-tree-row > svg {
+  flex: none;
+  color: var(--scene-muted);
+}
+.qi-tree-toggle {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--scene-muted);
+  flex: none;
+}
+.qi-tree-toggle:hover {
+  background: var(--n-hover, var(--glass-well));
+  color: var(--platform-colors-text);
+}
+.qi-tree-spacer {
+  width: 16px;
+  flex: none;
+}
+.qi-tree-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qi-tree-kind {
+  flex: none;
+  font-size: 11px;
+  color: var(--scene-muted);
+  text-transform: lowercase;
+}
+.qi-notes-list {
+  gap: 4px;
+  font-size: 12px;
+  color: var(--scene-muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+/* A file dragged over the stage: a straight dashed frame inside it says it will be taken, before the drop. */
+.viewport-slot[data-file-drop='true']::after {
+  content: '';
+  position: absolute;
+  inset: 8px;
+  z-index: 2;
+  border: 1px dashed var(--scene-accent);
+  background: color-mix(in srgb, var(--scene-accent) 6%, transparent);
+  pointer-events: none;
+}
+@media (max-width: 700px) {
+  .toolbar-btn-label {
+    display: none;
+  }
+}
+/* Stacked under the stage the inspector is full width: two preset columns once there is room, and one scroller
+   (the inspector's), not boxes that scroll inside it. */
+@media (max-width: 768px) {
+  .studio-preset-grid {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
+  }
+  .qi-material-list,
+  .qi-asset-list,
+  .qi-tree {
+    max-height: none;
+    overflow-x: hidden;
+    overflow-y: visible;
+  }
 }
 .inspector > [data-chrome='section-label'] {
   display: block;
@@ -753,7 +1501,7 @@ button:focus-visible {
 }
 @media (prefers-reduced-transparency: reduce) {
   .standalone-header, .scene-titlebar, .scene-toolbar[data-chrome='toolbar'],
-  .outline, .inspector, .inspector .panel-heading, .timeline,
+  .outline, .inspector, .inspector .panel-heading, .inspector-sticky-chrome, .timeline,
   .empty-scene, .viewport-caption span, .error-banner {
     background: var(--platform-colors-surface);
     backdrop-filter: none;
@@ -877,7 +1625,8 @@ button:focus-visible {
     min-width: 60px;
   }
   .inspector {
-    padding: 0 12px 14px;
+    --inspector-pad: 12px;
+    padding-bottom: 14px;
   }
 }
 @media (max-width: 480px) {
@@ -950,5 +1699,31 @@ button:focus-visible {
   }
   .texture-library-item {
     min-height: 44px;
+  }
+  .inspector-tab,
+  .qi-source-tab,
+  .qi-pick-btn,
+  .qi-inline-action,
+  .qi-primary-btn,
+  .qi-secondary-btn {
+    height: auto;
+    min-height: 44px;
+  }
+  .qi-source-bar [data-chrome='toolbar-control'] {
+    align-self: stretch;
+  }
+  .studio-range {
+    min-height: 44px;
+  }
+  .studio-preset-card {
+    min-height: 44px;
+  }
+  .qi-tree-row {
+    min-height: 44px;
+  }
+  .qi-tree-toggle,
+  .qi-tree-spacer {
+    width: 44px;
+    height: 44px;
   }
 }

@@ -263,3 +263,168 @@ it('commits a gizmo drag only when the handle actually moved the object', async 
   expect(store.getSnapshot().scene.keyframes).toHaveLength(3)
   expect(store.getSnapshot().scene.keyframes.find(k => k.time === 2)!.value[1]).toBe(1)
 })
+
+it('applies studio presets, restores materials after clay override render, and resets Camera & Stage cleanly', async () => {
+  await mount()
+  await runFrame()
+  const renderedScene = rendered.draw.mock.calls.at(-1)![0] as THREE.Scene
+  const mesh = renderedScene.getObjectByName(store.getSnapshot().scene.objects[0]!.id) as THREE.Mesh
+  const originalMaterial = mesh.material
+
+  let state!: ReturnType<NonNullable<ViewportAPI['applyStudioPreset']>>
+  await act(async () => {
+    state = api.current!.applyStudioPreset!('isometric-clay')
+  })
+  expect(state.activePresetId).toBe('isometric-clay')
+  expect(state.clayOverride).toBe(true)
+  expect(store.getContentSnapshot().settings.background).toBe('#dfe3e8')
+  expect(store.getCameraSnapshot().fov).toBe(18)
+
+  // Drawing with clay override must restore original mesh material right after draw
+  await runFrame()
+  expect(mesh.material).toBe(originalMaterial)
+
+  // Turning on turntable continues frames; turning off stops cleanly
+  await act(async () => {
+    state = api.current!.setStudioControls!({ turntableEnabled: true, turntableSpeedDeg: 30 })
+  })
+  expect(state.turntableEnabled).toBe(true)
+  await runFrame()
+  expect(jobs.size).toBe(1)
+
+  await act(async () => {
+    state = api.current!.resetStage!()
+  })
+  expect(state.activePresetId).toBeNull()
+  expect(state.clayOverride).toBe(false)
+  expect(state.turntableEnabled).toBe(false)
+  await runFrame()
+  expect(jobs.size).toBe(0)
+})
+
+it('inspects the active live scene and loads/disposes a GLB preview cleanly', async () => {
+  await mount()
+  await runFrame()
+  const live = api.current!.inspectLiveScene!()
+  expect(live.format).toBe('Pure3D Scene')
+  expect(live.meshCount).toBe(1)
+  expect(live.triangleCount).toBe(12)
+
+  // Export a minimal GLB and load it into the live preview group
+  const { exportScene } = await import('../lib/threeScene')
+  const exported = await exportScene(store.getContentSnapshot(), 'glb', 0)
+  const previewReport = await api.current!.loadGltfPreview!(exported.data as ArrayBuffer, 'preview.glb')
+  expect(api.current!.hasGltfPreview!()).toBe(true)
+  expect(previewReport.meshCount).toBe(1)
+
+  // Combined live inspection sees both active scene + preview mesh (not sky domes)
+  const combined = api.current!.inspectLiveScene!()
+  expect(combined.meshCount).toBe(2)
+
+  api.current!.clearGltfPreview!()
+  expect(api.current!.hasGltfPreview!()).toBe(false)
+  expect(api.current!.inspectLiveScene!().meshCount).toBe(1)
+})
+
+it('restores studio preset visual overrides on Undo, Redo, and saved-scene reopen', async () => {
+  await mount()
+  await runFrame()
+
+  await act(async () => {
+    api.current!.applyStudioPreset!('isometric-clay')
+  })
+  expect(api.current!.getStudioState!().activePresetId).toBe('isometric-clay')
+  expect(api.current!.getStudioState!().clayOverride).toBe(true)
+
+  const savedSnapshot = structuredClone(store.getDocument(true))
+
+  // Undo clears clayOverride and activePresetId in viewport state
+  await act(async () => {
+    store.history('undo')
+  })
+  expect(api.current!.getStudioState!().activePresetId).toBeNull()
+  expect(api.current!.getStudioState!().clayOverride).toBe(false)
+
+  // Redo restores isometric-clay visual overrides
+  await act(async () => {
+    store.history('redo')
+  })
+  expect(api.current!.getStudioState!().activePresetId).toBe('isometric-clay')
+  expect(api.current!.getStudioState!().clayOverride).toBe(true)
+
+  // Reopening a fresh scene clears preset; reopening saved scene restores it
+  await act(async () => {
+    store.replace(emptyScene('Fresh'))
+  })
+  expect(api.current!.getStudioState!().activePresetId).toBeNull()
+  expect(api.current!.getStudioState!().clayOverride).toBe(false)
+
+  await act(async () => {
+    store.replace(savedSnapshot)
+  })
+  expect(api.current!.getStudioState!().activePresetId).toBe('isometric-clay')
+  expect(api.current!.getStudioState!().clayOverride).toBe(true)
+
+  // Applying Product Turntable starts spinning; Undoing it stops spinning cleanly
+  await act(async () => {
+    api.current!.applyStudioPreset!('product-turntable')
+  })
+  expect(api.current!.getStudioState!().turntableEnabled).toBe(true)
+  await runFrame()
+  expect(jobs.size).toBe(1)
+
+  await act(async () => {
+    store.history('undo')
+  })
+  expect(api.current!.getStudioState!().turntableEnabled).toBe(false)
+  await runFrame()
+  expect(jobs.size).toBe(0)
+})
+
+it('disposes preview geometry/materials on document replacement and rejects non-self-contained preview assets', async () => {
+  await mount()
+  await runFrame()
+  const { exportScene, disposeScene } = await import('../lib/threeScene')
+  const exported = await exportScene(store.getContentSnapshot(), 'glb', 0)
+
+  // Reject external-image glTF at preview loader boundary
+  await expect(
+    api.current!.loadGltfPreview!(
+      JSON.stringify({ asset: { version: '2.0' }, images: [{ uri: 'https://example.com/tex.png' }] }),
+      'remote.gltf',
+    ),
+  ).rejects.toThrow(/external/i)
+
+  const geomDispose = vi.spyOn(THREE.BufferGeometry.prototype, 'dispose')
+  await api.current!.loadGltfPreview!(exported.data as ArrayBuffer, 'preview.glb')
+  expect(api.current!.hasGltfPreview!()).toBe(true)
+
+  // Replacing the document must clear and dispose the preview so it cannot bleed into the new scene
+  geomDispose.mockClear()
+  await act(async () => {
+    store.replace(emptyScene('Next Document'))
+  })
+  expect(api.current!.hasGltfPreview!()).toBe(false)
+  expect(geomDispose).toHaveBeenCalled()
+
+  // disposeScene frees Line, LineLoop, InstancedMesh, and SkinnedMesh skeleton GPU resources
+  const container = new THREE.Group()
+  const line = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial())
+  const loop = new THREE.LineLoop(new THREE.BufferGeometry(), new THREE.LineBasicMaterial())
+  const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial(), 2)
+  const skinned = new THREE.SkinnedMesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial())
+  const bone = new THREE.Bone()
+  const skeleton = new THREE.Skeleton([bone])
+  skinned.bind(skeleton)
+  container.add(line, loop, inst, skinned)
+
+  const instSpy = vi.spyOn(inst, 'dispose')
+  const skelSpy = vi.spyOn(skeleton, 'dispose')
+  const lineGeoSpy = vi.spyOn(line.geometry, 'dispose')
+  const loopMatSpy = vi.spyOn(loop.material as THREE.Material, 'dispose')
+  disposeScene(container)
+  expect(instSpy).toHaveBeenCalledTimes(1)
+  expect(skelSpy).toHaveBeenCalledTimes(1)
+  expect(lineGeoSpy).toHaveBeenCalledTimes(1)
+  expect(loopMatSpy).toHaveBeenCalledTimes(1)
+})
