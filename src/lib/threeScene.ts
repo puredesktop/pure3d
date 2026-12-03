@@ -322,14 +322,18 @@ export function disposeScene(root: THREE.Object3D) {
       }
     }
   })
+  const closedBitmaps = new Set<ImageBitmap>()
   for (const skeleton of skeletons) skeleton.dispose()
   for (const texture of textures) {
     texture.dispose()
     if (
       typeof ImageBitmap !== 'undefined' &&
-      texture.image instanceof ImageBitmap
-    )
+      texture.image instanceof ImageBitmap &&
+      !closedBitmaps.has(texture.image)
+    ) {
+      closedBitmaps.add(texture.image)
       texture.image.close()
+    }
   }
   for (const material of materials) material.dispose()
   for (const geometry of geometries) geometry.dispose()

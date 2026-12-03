@@ -364,6 +364,21 @@ it('restores studio preset visual overrides on Undo, Redo, and saved-scene reope
   })
   expect(api.current!.getStudioState!().activePresetId).toBe('isometric-clay')
   expect(api.current!.getStudioState!().clayOverride).toBe(true)
+
+  // Applying Product Turntable starts spinning; Undoing it stops spinning cleanly
+  await act(async () => {
+    api.current!.applyStudioPreset!('product-turntable')
+  })
+  expect(api.current!.getStudioState!().turntableEnabled).toBe(true)
+  await runFrame()
+  expect(jobs.size).toBe(1)
+
+  await act(async () => {
+    store.history('undo')
+  })
+  expect(api.current!.getStudioState!().turntableEnabled).toBe(false)
+  await runFrame()
+  expect(jobs.size).toBe(0)
 })
 
 it('disposes preview geometry/materials on document replacement and rejects non-self-contained preview assets', async () => {

@@ -15,7 +15,7 @@ import {
 } from './sceneInspector'
 import { emptyScene, makeObject } from './scene'
 import { exportScene } from './threeScene'
-import { importModel } from './importModel'
+import { importModel, objectsFromModel } from './importModel'
 
 /** Build a valid minimal ZIP archive (Store or custom compression method) for USDZ testing. */
 function buildZip(
@@ -332,7 +332,44 @@ describe('GLB & glTF 2.0 inspection', () => {
     const oobReport = inspectGLB(oobGlb, 'oob.glb')
     expect(oobReport.canLoadIntoViewport).toBe(false)
     expect(oobReport.issues.some(i => i.code === 'BUFFER_VIEW_OUT_OF_BOUNDS')).toBe(true)
-    expect(() => assertSelfContainedPreviewAsset(oobGlb, 'oob.glb')).toThrow(/exceeds available buffer length/i)
+    expect(() => assertSelfContainedPreviewAsset(oobGlb, 'oob.glb')).toThrow(/exceeds available buffer length|exceeding embedded GLB BIN/i)
+
+    // Duplicate BIN chunks must be rejected
+    const jsonChunk = new TextEncoder().encode('{"asset":{"version":"2.0"}} ')
+    const binTotal = 12 + 8 + jsonChunk.length + 8 + 4 + 8 + 4
+    const dupBin = new Uint8Array(binTotal)
+    const dbv = new DataView(dupBin.buffer)
+    dbv.setUint32(0, 0x46546c67, true)
+    dbv.setUint32(4, 2, true)
+    dbv.setUint32(8, binTotal, true)
+    dbv.setUint32(12, jsonChunk.length, true)
+    dbv.setUint32(16, 0x4e4f534a, true)
+    dupBin.set(jsonChunk, 20)
+    const b1 = 20 + jsonChunk.length
+    dbv.setUint32(b1, 4, true)
+    dbv.setUint32(b1 + 4, 0x004e4942, true)
+    const b2 = b1 + 12
+    dbv.setUint32(b2, 4, true)
+    dbv.setUint32(b2 + 4, 0x004e4942, true)
+    expect(() => inspectGLB(dupBin.buffer, 'dup-bin.glb')).toThrow(/Duplicate GLB BIN chunk/i)
+
+    // Short inline data URI & out-of-bounds accessor must fail validation
+    const badAccGltf = JSON.stringify({
+      asset: { version: '2.0' },
+      buffers: [{ uri: 'data:application/octet-stream;base64,AAAA', byteLength: 3 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 3 }],
+      accessors: [{ bufferView: 0, componentType: 5126, count: 4, type: 'VEC3' }],
+    })
+    expect(() => assertSelfContainedPreviewAsset(badAccGltf, 'bad-acc.gltf')).toThrow(/exceeding bufferView length/i)
+
+    // Editable import explicitly rejects InstancedMesh instead of silently dropping instances
+    const instGroup = new THREE.Group()
+    const instMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial(), 3)
+    instGroup.add(instMesh)
+    expect(() => objectsFromModel(instGroup, 'instanced')).toThrow(/EXT_mesh_gpu_instancing/i)
+    instMesh.geometry.dispose()
+    ;(instMesh.material as THREE.Material).dispose()
+    instMesh.dispose()
   })
 })
 

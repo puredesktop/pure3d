@@ -740,6 +740,7 @@ export function Workspace({
           e.target.value = ''
           if (!file) return
           run(async () => {
+            const epoch = store.getDocumentEpoch()
             const extension = file.name.split('.').pop()!.toLowerCase()
             if (extension === 'pure3d') {
               const scene = parseScene(JSON.parse(await file.text()))
@@ -755,6 +756,11 @@ export function Workspace({
                 extension,
                 file.name,
               )
+              if (store.getDocumentEpoch() !== epoch) {
+                throw new Error(
+                  'The scene changed while preparing this asset; nothing was applied',
+                )
+              }
               store.edit([
                 ...objects.textureAssets.map(asset => ({
                   op: 'addTextureAsset' as const,

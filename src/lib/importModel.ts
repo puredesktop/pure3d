@@ -3,7 +3,11 @@ import { makeObject } from './scene'
 import { nodeTransform, disposeScene } from './threeScene'
 import { objectSchema } from './schemas.mjs'
 import { textureFromMap } from './textures'
-import { parseGlbChunks } from './sceneInspector'
+import {
+  assertSelfContainedPreviewAsset,
+  parseGlbChunks,
+  parseGltfSafely,
+} from './sceneInspector'
 import type { SceneDocument, SceneObject } from '../types'
 
 export type ImportedModel = SceneObject[] & {
@@ -53,6 +57,7 @@ export function assertSelfContainedGLB(data: ArrayBuffer) {
     json as Parameters<typeof assertSelfContainedGltfJson>[0],
     'GLB',
   )
+  assertSelfContainedPreviewAsset(data, 'model.glb')
 }
 
 export function assertSelfContainedGLTF(text: string) {
@@ -71,6 +76,7 @@ export function assertSelfContainedGLTF(text: string) {
     json as Parameters<typeof assertSelfContainedGltfJson>[0],
     'glTF',
   )
+  assertSelfContainedPreviewAsset(text, 'model.gltf')
 }
 export function objectsFromModel(
   root: THREE.Object3D,
@@ -85,6 +91,11 @@ export function objectsFromModel(
   const droppedMaps = new Set<string>()
   Object.defineProperty(objects, 'droppedMaps', { value: droppedMaps, enumerable: false })
   const visit = (node: THREE.Object3D, parentId: string | null) => {
+    if (node instanceof THREE.InstancedMesh) {
+      throw new Error(
+        'Instanced meshes (EXT_mesh_gpu_instancing) cannot be converted to editable meshes; use viewport preview instead.',
+      )
+    }
     if (
       node instanceof THREE.SkinnedMesh ||
       node instanceof THREE.Line ||
@@ -182,40 +193,59 @@ export async function importModel(
   label = 'Imported model',
 ): Promise<ImportedModel> {
   let root: THREE.Object3D
+  let disposeRoots: THREE.Object3D[] = []
   let textures: Promise<unknown[]> | undefined
+  let revokeUrls: (() => void) | undefined
   if (extension === 'obj' && typeof data === 'string') {
     const { OBJLoader } = await import('three/addons/loaders/OBJLoader.js')
     root = new OBJLoader().parse(data)
+    disposeRoots = [root]
   } else if (extension === 'stl' && data instanceof ArrayBuffer) {
     const { STLLoader } = await import('three/addons/loaders/STLLoader.js')
     root = new THREE.Mesh(
       new STLLoader().parse(data),
       new THREE.MeshStandardMaterial(),
     )
+    disposeRoots = [root]
   } else if (extension === 'glb' && data instanceof ArrayBuffer) {
     assertSelfContainedGLB(data)
-    const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js')
-    const loaded = await new GLTFLoader().parseAsync(data, '')
+    const loaded = await parseGltfSafely(data)
     root = loaded.scene
+    disposeRoots = loaded.scenes
     textures = loaded.parser.getDependencies('texture')
+    revokeUrls = loaded.revokePendingUrls
   } else if (extension === 'gltf') {
     const text =
       typeof data === 'string'
         ? data
         : new TextDecoder('utf-8').decode(new Uint8Array(data))
     assertSelfContainedGLTF(text)
-    const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js')
-    const loaded = await new GLTFLoader().parseAsync(text, '')
+    const loaded = await parseGltfSafely(text)
     root = loaded.scene
+    disposeRoots = loaded.scenes
     textures = loaded.parser.getDependencies('texture')
+    revokeUrls = loaded.revokePendingUrls
   } else throw new Error('Choose an OBJ, STL or static self-contained GLB/glTF file')
+  let decodedTextures: unknown[] = []
   try {
-    if (textures && (await textures).some(texture => !texture))
-      throw new Error(
-        'A GLB texture could not be decoded; the model was not imported',
-      )
+    if (textures) {
+      decodedTextures = await textures
+      if (decodedTextures.some(texture => !texture))
+        throw new Error(
+          'A GLB texture could not be decoded; the model was not imported',
+        )
+    }
     return objectsFromModel(root, label)
   } finally {
-    disposeScene(root)
+    revokeUrls?.()
+    for (const sceneRoot of disposeRoots) disposeScene(sceneRoot)
+    for (const tex of decodedTextures) {
+      if (tex instanceof THREE.Texture) {
+        tex.dispose()
+        if (typeof ImageBitmap !== 'undefined' && tex.image instanceof ImageBitmap) {
+          tex.image.close()
+        }
+      }
+    }
   }
 }

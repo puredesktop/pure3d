@@ -31,6 +31,7 @@ import {
 import {
   assertSelfContainedPreviewAsset,
   inspectThreeScene,
+  parseGltfSafely,
   type SceneInspectionReport,
 } from '../lib/sceneInspector'
 import {
@@ -314,11 +315,15 @@ export const SceneViewport = memo(function SceneViewport({
         document = state.scene
         built.reconcile(document, state.time)
         const resolvedLook = resolveLook(document)
+        const presetChanged = resolvedLook.studioPreset !== studioState.activePresetId
         studioState = {
           ...studioState,
           activePresetId: resolvedLook.studioPreset,
           clayOverride: resolvedLook.clayOverride,
           exposure: resolvedLook.exposure,
+          ...(presetChanged && resolvedLook.studioPreset !== 'product-turntable'
+            ? { turntableEnabled: false }
+            : {}),
         }
         watchTextures()
         // Refresh editor helpers, while leaving the reconciled scene nodes intact.
@@ -613,11 +618,18 @@ export const SceneViewport = memo(function SceneViewport({
         assertSelfContainedPreviewAsset(data, sourceName)
         const token = ++previewToken
         const loadEpoch = store.getDocumentEpoch()
-        const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js')
-        const loaded = await new GLTFLoader().parseAsync(data, '')
+        const loaded = await parseGltfSafely(data)
+        try {
+          await loaded.parser.getDependencies('texture').catch(() => [])
+        } finally {
+          loaded.revokePendingUrls()
+        }
         if (disposed || token !== previewToken || store.getDocumentEpoch() !== loadEpoch) {
-          disposeScene(loaded.scene)
+          for (const sceneRoot of loaded.scenes) disposeScene(sceneRoot)
           throw new Error('Preview cancelled because another model was loaded, the document changed, or viewport closed')
+        }
+        for (const altScene of loaded.scenes) {
+          if (altScene !== loaded.scene) disposeScene(altScene)
         }
         disposeScene(previewGroup)
         previewGroup.clear()

@@ -188,6 +188,100 @@ function asVec3(value: unknown): [number, number, number] | null {
   return null
 }
 
+function decodedDataUriByteLength(uri: string): number | null {
+  if (!uri.startsWith('data:')) return null
+  const comma = uri.indexOf(',')
+  if (comma < 0) return null
+  const meta = uri.slice(5, comma)
+  const payload = uri.slice(comma + 1)
+  if (/;base64$/i.test(meta)) {
+    const clean = payload.replace(/\s+/g, '')
+    if (clean.length === 0) return 0
+    if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null
+    const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0
+    return (clean.length / 4) * 3 - pad
+  }
+  try {
+    return new TextEncoder().encode(decodeURIComponent(payload)).byteLength
+  } catch {
+    return null
+  }
+}
+
+const GLTF_COMPONENT_BYTES: Record<number, number> = {
+  5120: 1, // BYTE
+  5121: 1, // UNSIGNED_BYTE
+  5122: 2, // SHORT
+  5123: 2, // UNSIGNED_SHORT
+  5125: 4, // UNSIGNED_INT
+  5126: 4, // FLOAT
+}
+
+const GLTF_TYPE_COMPONENTS: Record<string, number> = {
+  SCALAR: 1,
+  VEC2: 2,
+  VEC3: 3,
+  VEC4: 4,
+  MAT2: 4,
+  MAT3: 9,
+  MAT4: 16,
+}
+
+function accessorElementBytes(componentType: unknown, type: unknown): number | null {
+  if (typeof componentType !== 'number' || typeof type !== 'string') return null
+  const compSize = GLTF_COMPONENT_BYTES[componentType]
+  const compCount = GLTF_TYPE_COMPONENTS[type]
+  if (!compSize || !compCount) return null
+  return compSize * compCount
+}
+
+/**
+ * Parse a glTF/GLB via Three's GLTFLoader with a dedicated LoadingManager that tracks
+ * and revokes any Blob URLs created for embedded textures if decoding fails or completes.
+ */
+export async function parseGltfSafely(
+  data: ArrayBuffer | string,
+): Promise<{
+  scene: THREE.Group
+  scenes: THREE.Group[]
+  animations: THREE.AnimationClip[]
+  parser: { getDependencies: (type: string) => Promise<unknown[]> }
+  revokePendingUrls: () => void
+}> {
+  const trackedBlobUrls = new Set<string>()
+  const manager = new THREE.LoadingManager()
+  manager.setURLModifier(url => {
+    if (url.startsWith('blob:')) trackedBlobUrls.add(url)
+    return url
+  })
+  const revokePendingUrls = () => {
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      for (const url of trackedBlobUrls) {
+        try {
+          URL.revokeObjectURL(url)
+        } catch {
+          // ignore already-revoked URLs
+        }
+      }
+    }
+    trackedBlobUrls.clear()
+  }
+  const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js')
+  try {
+    const loaded = await new GLTFLoader(manager).parseAsync(data, '')
+    return {
+      scene: loaded.scene,
+      scenes: loaded.scenes ?? [loaded.scene],
+      animations: loaded.animations ?? [],
+      parser: loaded.parser,
+      revokePendingUrls,
+    }
+  } catch (error) {
+    revokePendingUrls()
+    throw error
+  }
+}
+
 function primitiveTriangles(count: number, mode: number): number {
   if (count <= 0) return 0
   if (mode === 4) return Math.floor(count / 3) // TRIANGLES
@@ -300,37 +394,157 @@ export function inspectGLTFJson(
     })
   }
 
-  // Validate embedded GLB BIN & bufferView ranges so out-of-bounds views cannot pass as loadable
+  // Validate buffer byteLengths (GLB BIN & inline data URIs), bufferViews, and accessors
+  const effectiveBufferLengths: Array<number | null> = rawBuffers.map((buf, bufIdx) => {
+    if (!isPlainObject(buf)) return null
+    const declared = asNonNegativeInt(buf.byteLength)
+    if (declared === null) return null
+    if (context.format === 'GLB' && bufIdx === 0 && !buf.uri) {
+      const binLen = context.binChunkByteLength ?? 0
+      if (declared > binLen) {
+        issues.push({
+          severity: 'error',
+          code: 'GLB_BUFFER_TRUNCATED',
+          message: `glTF buffer #0 declares ${declared} bytes, exceeding embedded GLB BIN chunk (${binLen} bytes).`,
+          action: 'Re-export the binary .glb file.',
+        })
+        return binLen
+      }
+      // Enforce declared byteLength (do not allow views to read into trailing 4-byte BIN padding)
+      return declared
+    }
+    if (typeof buf.uri === 'string' && buf.uri.startsWith('data:')) {
+      const decodedLen = decodedDataUriByteLength(buf.uri)
+      if (decodedLen === null || declared > decodedLen) {
+        issues.push({
+          severity: 'error',
+          code: 'INVALID_DATA_URI_BUFFER',
+          message: `Inline data URI buffer #${bufIdx} is malformed or shorter than declared ${declared} bytes.`,
+          action: 'Re-export the glTF file with valid embedded base64 buffers.',
+        })
+        return decodedLen ?? 0
+      }
+      return declared
+    }
+    return declared
+  })
+
   const rawBufferViews = Array.isArray(json.bufferViews) ? json.bufferViews : []
+  const validatedViews: Array<{ byteLength: number; byteStride: number | null } | null> = []
+  let bufferViewFailed = false
   for (let i = 0; i < rawBufferViews.length; i++) {
     const bv = rawBufferViews[i]
-    if (!isPlainObject(bv)) continue
+    if (!isPlainObject(bv)) {
+      validatedViews.push(null)
+      continue
+    }
     const bufIndex = asNonNegativeInt(bv.buffer)
     const byteOffset = bv.byteOffset === undefined ? 0 : asNonNegativeInt(bv.byteOffset)
     const byteLength = asNonNegativeInt(bv.byteLength)
+    const byteStride = bv.byteStride === undefined ? null : asNonNegativeInt(bv.byteStride)
     if (bufIndex === null || bufIndex >= rawBuffers.length || byteOffset === null || byteLength === null) {
+      if (!bufferViewFailed) {
+        bufferViewFailed = true
+        issues.push({
+          severity: 'error',
+          code: 'INVALID_BUFFER_VIEW',
+          message: `glTF bufferView #${i} has an invalid buffer index or byte range.`,
+          action: 'Re-export the model from a glTF 2.0 compliant tool.',
+        })
+      }
+      validatedViews.push(null)
+      continue
+    }
+    const availableLen = effectiveBufferLengths[bufIndex] ?? null
+    if (availableLen !== null && (byteOffset > availableLen || byteLength > availableLen - byteOffset)) {
+      if (!bufferViewFailed) {
+        bufferViewFailed = true
+        issues.push({
+          severity: 'error',
+          code: 'BUFFER_VIEW_OUT_OF_BOUNDS',
+          message: `glTF bufferView #${i} (offset ${byteOffset}, length ${byteLength}) exceeds available buffer length (${availableLen} bytes).`,
+          action: 'The binary buffer appears truncated or misaligned; re-export the asset.',
+        })
+      }
+      validatedViews.push(null)
+      continue
+    }
+    validatedViews.push({ byteLength, byteStride })
+  }
+
+  // Validate accessor & sparse-accessor bounds against their bufferViews
+  for (let i = 0; i < accessors.length; i++) {
+    const acc = accessors[i]
+    if (!isPlainObject(acc)) continue
+    const count = asNonNegativeInt(acc.count)
+    const elemBytes = accessorElementBytes(acc.componentType, acc.type)
+    if (count === null || elemBytes === null) {
       issues.push({
         severity: 'error',
-        code: 'INVALID_BUFFER_VIEW',
-        message: `glTF bufferView #${i} has an invalid buffer index or byte range.`,
+        code: 'INVALID_ACCESSOR',
+        message: `glTF accessor #${i} has an invalid count, componentType, or type.`,
         action: 'Re-export the model from a glTF 2.0 compliant tool.',
       })
       break
     }
-    const bufObj = isPlainObject(rawBuffers[bufIndex]) ? rawBuffers[bufIndex] : null
-    const declaredBufLen = bufObj ? asNonNegativeInt(bufObj.byteLength) : null
-    const availableLen =
-      context.format === 'GLB' && bufIndex === 0 && !bufObj?.uri
-        ? context.binChunkByteLength ?? 0
-        : declaredBufLen
-    if (availableLen !== null && (byteOffset > availableLen || byteLength > availableLen - byteOffset)) {
-      issues.push({
-        severity: 'error',
-        code: 'BUFFER_VIEW_OUT_OF_BOUNDS',
-        message: `glTF bufferView #${i} (offset ${byteOffset}, length ${byteLength}) exceeds available buffer length (${availableLen} bytes).`,
-        action: 'The binary buffer appears truncated or misaligned; re-export the asset.',
-      })
-      break
+    if (acc.bufferView !== undefined) {
+      const bvIdx = asNonNegativeInt(acc.bufferView)
+      const accOffset = acc.byteOffset === undefined ? 0 : asNonNegativeInt(acc.byteOffset)
+      const viewInfo = bvIdx !== null && bvIdx < validatedViews.length ? validatedViews[bvIdx] : null
+      if (bvIdx === null || accOffset === null || !viewInfo) {
+        issues.push({
+          severity: 'error',
+          code: 'INVALID_ACCESSOR_VIEW',
+          message: `glTF accessor #${i} references an invalid bufferView or byteOffset.`,
+          action: 'Re-export the asset with valid accessor buffer views.',
+        })
+        break
+      }
+      const stride = viewInfo.byteStride ?? elemBytes
+      const requiredBytes = count === 0 ? 0 : stride * (count - 1) + elemBytes
+      if (stride < elemBytes || accOffset > viewInfo.byteLength || requiredBytes > viewInfo.byteLength - accOffset) {
+        issues.push({
+          severity: 'error',
+          code: 'ACCESSOR_OUT_OF_BOUNDS',
+          message: `glTF accessor #${i} requires ${requiredBytes} bytes at offset ${accOffset}, exceeding bufferView length (${viewInfo.byteLength} bytes).`,
+          action: 'The binary buffer or accessor offsets are corrupted; re-export the asset.',
+        })
+        break
+      }
+    }
+    if (isPlainObject(acc.sparse)) {
+      const sp = acc.sparse
+      const spCount = asNonNegativeInt(sp.count)
+      const spIndices = isPlainObject(sp.indices) ? sp.indices : null
+      const spValues = isPlainObject(sp.values) ? sp.values : null
+      const idxBytes = spIndices && typeof spIndices.componentType === 'number' ? GLTF_COMPONENT_BYTES[spIndices.componentType] ?? null : null
+      const idxViewIdx = spIndices ? asNonNegativeInt(spIndices.bufferView) : null
+      const idxOff = spIndices ? (spIndices.byteOffset === undefined ? 0 : asNonNegativeInt(spIndices.byteOffset)) : null
+      const valViewIdx = spValues ? asNonNegativeInt(spValues.bufferView) : null
+      const valOff = spValues ? (spValues.byteOffset === undefined ? 0 : asNonNegativeInt(spValues.byteOffset)) : null
+      const idxView = idxViewIdx !== null && idxViewIdx < validatedViews.length ? validatedViews[idxViewIdx] : null
+      const valView = valViewIdx !== null && valViewIdx < validatedViews.length ? validatedViews[valViewIdx] : null
+      if (
+        spCount === null ||
+        spCount > count ||
+        !idxBytes ||
+        idxOff === null ||
+        valOff === null ||
+        !idxView ||
+        !valView ||
+        idxOff > idxView.byteLength ||
+        spCount * idxBytes > idxView.byteLength - idxOff ||
+        valOff > valView.byteLength ||
+        spCount * elemBytes > valView.byteLength - valOff
+      ) {
+        issues.push({
+          severity: 'error',
+          code: 'SPARSE_ACCESSOR_OUT_OF_BOUNDS',
+          message: `glTF accessor #${i} has out-of-bounds sparse indices or values.`,
+          action: 'Re-export the asset with valid sparse accessor buffers.',
+        })
+        break
+      }
     }
   }
 
@@ -703,12 +917,11 @@ export function parseGlbChunks(
 
   while (offset < declaredLength) {
     if (chunkIndex >= MAX_GLB_CHUNKS) {
-      warnings.push({
-        severity: 'warning',
-        code: 'TOO_MANY_GLB_CHUNKS',
-        message: `Stopped scanning after ${MAX_GLB_CHUNKS} GLB chunks.`,
-      })
-      break
+      throw new SceneInspectionError(
+        'TOO_MANY_GLB_CHUNKS',
+        `"${sourceName}" contains more than ${MAX_GLB_CHUNKS} GLB chunks.`,
+        'Re-export the asset as a standard 2-chunk (JSON + BIN) GLB v2 file.',
+      )
     }
     if (declaredLength - offset < 8) {
       throw new SceneInspectionError(
